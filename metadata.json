@@ -1,0 +1,6 @@
+{
+  "name": "LinkGuard",
+  "description": "Silent connectivity guard that monitors and restores Hotspot, Mobile Data, and Airplane Mode states.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
