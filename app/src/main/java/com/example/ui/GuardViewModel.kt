@@ -1,10 +1,12 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.SharedPreferences
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.PrefsManager
 import com.example.receiver.AutomationScheduler
+import com.example.service.ConnectivityGuardService
 import com.example.util.PermissionStatus
 import com.example.util.PermissionUtils
 import kotlinx.coroutines.Job
@@ -14,8 +16,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.roundToInt
 
 data class GuardUiState(
@@ -24,6 +24,8 @@ data class GuardUiState(
     val hotspotDelayMinutes: Float = PrefsManager.DEFAULT_HOTSPOT_DELAY_MIN,
     val mobileDataDelayMinutes: Float = PrefsManager.DEFAULT_MOBILE_DATA_DELAY_MIN,
     val airplaneDelayMinutes: Float = PrefsManager.DEFAULT_AIRPLANE_DELAY_MIN,
+    val isCalibrated: Boolean = false,
+    val isCalibrating: Boolean = false,
     val highlightMissingPermissions: Boolean = false
 ) {
     val isConnected: Boolean
@@ -35,8 +37,23 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = PrefsManager(application)
     private var highlightJob: Job? = null
 
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == PrefsManager.KEY_CALIBRATED_AT) {
+            _uiState.update { it.copy(isCalibrated = prefs.isCalibrated()) }
+        }
+    }
+
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<GuardUiState> = _uiState.asStateFlow()
+
+    init {
+        prefs.registerListener(prefsListener)
+    }
+
+    override fun onCleared() {
+        prefs.unregisterListener(prefsListener)
+        super.onCleared()
+    }
 
     private fun loadInitialState(): GuardUiState {
         val ctx = getApplication<Application>()
@@ -52,7 +69,8 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
             isMasterEnabled = master,
             hotspotDelayMinutes = prefs.getHotspotDelayMinutes(),
             mobileDataDelayMinutes = prefs.getMobileDataDelayMinutes(),
-            airplaneDelayMinutes = prefs.getAirplaneDelayMinutes()
+            airplaneDelayMinutes = prefs.getAirplaneDelayMinutes(),
+            isCalibrated = prefs.isCalibrated()
         )
     }
 
@@ -69,6 +87,7 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 permissions = perms,
                 isMasterEnabled = effectiveMaster,
+                isCalibrated = prefs.isCalibrated(),
                 highlightMissingPermissions = if (perms.allGranted) false else state.highlightMissingPermissions
             )
         }
@@ -98,6 +117,35 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
                 isMasterEnabled = requestedEnabled,
                 highlightMissingPermissions = false
             )
+        }
+    }
+
+    fun onCalibrateTilesClicked() {
+        val ctx = getApplication<Application>()
+        val perms = PermissionUtils.getPermissionStatus(ctx)
+        val service = ConnectivityGuardService.instance
+
+        if (!perms.accessibilityEnabled || service == null) {
+            _uiState.update {
+                it.copy(
+                    permissions = perms,
+                    highlightMissingPermissions = true
+                )
+            }
+            triggerHighlightReset()
+            return
+        }
+
+        if (_uiState.value.isCalibrating) return
+
+        _uiState.update { it.copy(isCalibrating = true) }
+        service.calibrateQuickSettings {
+            _uiState.update { state ->
+                state.copy(
+                    isCalibrating = false,
+                    isCalibrated = prefs.isCalibrated()
+                )
+            }
         }
     }
 
@@ -140,18 +188,9 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stepValue(current: Float, direction: Int): Float {
-        return if (direction > 0) {
-            when {
-                current < 1.0f -> 1.0f
-                else -> (floor(current) + 1.0f).coerceAtMost(PrefsManager.MAX_DELAY_MINUTES)
-            }
-        } else {
-            when {
-                current <= 0.5f -> 0.5f
-                current <= 1.0f -> 0.5f
-                else -> (ceil(current) - 1.0f).coerceAtLeast(0.5f)
-            }
-        }
+        val halfSteps = (current * 2f).roundToInt()
+        val nextHalfSteps = if (direction > 0) halfSteps + 1 else halfSteps - 1
+        return (nextHalfSteps * 0.5f).coerceIn(0.5f, PrefsManager.MAX_DELAY_MINUTES)
     }
 
     private fun clampRounded(minutes: Float): Float {

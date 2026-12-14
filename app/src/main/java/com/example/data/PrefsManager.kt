@@ -2,7 +2,15 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.ai.TileCoordinate
+import com.example.ai.TileMappingResult
 import kotlin.math.roundToLong
+
+enum class TileTarget {
+    HOTSPOT,
+    MOBILE_DATA,
+    AIRPLANE_MODE
+}
 
 class PrefsManager(context: Context) {
 
@@ -57,6 +65,86 @@ class PrefsManager(context: Context) {
         prefs.edit().putBoolean(KEY_LAST_AIRPLANE_ON, isOn).apply()
     }
 
+    fun saveTileMapping(result: TileMappingResult) {
+        val editor = prefs.edit()
+        result.hotspot?.let { writeCoord(editor, TileTarget.HOTSPOT, it) }
+        result.mobileData?.let { writeCoord(editor, TileTarget.MOBILE_DATA, it) }
+        result.airplaneMode?.let { writeCoord(editor, TileTarget.AIRPLANE_MODE, it) }
+        if (result.hasAny) {
+            editor.putLong(KEY_CALIBRATED_AT, System.currentTimeMillis())
+        }
+        editor.apply()
+    }
+
+    fun saveTileCoordinate(target: TileTarget, coordinate: TileCoordinate) {
+        val editor = prefs.edit()
+        writeCoord(editor, target, coordinate)
+        editor.putLong(KEY_CALIBRATED_AT, System.currentTimeMillis())
+        editor.apply()
+    }
+
+    fun getTileCoordinate(target: TileTarget): TileCoordinate? {
+        val prefix = targetKeyPrefix(target)
+        val x = prefs.getInt("${prefix}_x", -1)
+        val y = prefs.getInt("${prefix}_y", -1)
+        if (x <= 0 || y <= 0) return null
+        val page = prefs.getInt("${prefix}_page", 0)
+        return TileCoordinate(x = x, y = y, page = page)
+    }
+
+    fun isCalibrated(): Boolean {
+        if (prefs.getLong(KEY_CALIBRATED_AT, 0L) <= 0L) return false
+        return getTileCoordinate(TileTarget.HOTSPOT) != null ||
+            getTileCoordinate(TileTarget.MOBILE_DATA) != null ||
+            getTileCoordinate(TileTarget.AIRPLANE_MODE) != null
+    }
+
+    fun getPendingAlarmTriggerAt(target: TileTarget): Long =
+        prefs.getLong(pendingAlarmKey(target), 0L)
+
+    fun setPendingAlarmTriggerAt(target: TileTarget, triggerAtElapsed: Long) {
+        prefs.edit().putLong(pendingAlarmKey(target), triggerAtElapsed).apply()
+    }
+
+    fun clearAllPendingAlarms() {
+        prefs.edit()
+            .putLong(pendingAlarmKey(TileTarget.HOTSPOT), 0L)
+            .putLong(pendingAlarmKey(TileTarget.MOBILE_DATA), 0L)
+            .putLong(pendingAlarmKey(TileTarget.AIRPLANE_MODE), 0L)
+            .apply()
+    }
+
+    fun registerListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    private fun writeCoord(
+        editor: SharedPreferences.Editor,
+        target: TileTarget,
+        coordinate: TileCoordinate
+    ) {
+        val prefix = targetKeyPrefix(target)
+        editor.putInt("${prefix}_x", coordinate.x)
+        editor.putInt("${prefix}_y", coordinate.y)
+        editor.putInt("${prefix}_page", coordinate.page)
+    }
+
+    private fun targetKeyPrefix(target: TileTarget): String = when (target) {
+        TileTarget.HOTSPOT -> "tile_hotspot"
+        TileTarget.MOBILE_DATA -> "tile_mobile_data"
+        TileTarget.AIRPLANE_MODE -> "tile_airplane"
+    }
+
+    private fun pendingAlarmKey(target: TileTarget): String = when (target) {
+        TileTarget.HOTSPOT -> "pending_alarm_hotspot"
+        TileTarget.MOBILE_DATA -> "pending_alarm_mobile_data"
+        TileTarget.AIRPLANE_MODE -> "pending_alarm_airplane"
+    }
+
     private fun minutesToMillis(minutes: Float): Long =
         (minutes * 60_000f).roundToLong().coerceAtLeast(MIN_DELAY_MILLIS)
 
@@ -67,6 +155,7 @@ class PrefsManager(context: Context) {
         const val KEY_MOBILE_DATA_DELAY_MINUTES = "mobile_data_delay_minutes"
         const val KEY_AIRPLANE_DELAY_MINUTES = "airplane_delay_minutes"
         const val KEY_LAST_AIRPLANE_ON = "last_airplane_on"
+        const val KEY_CALIBRATED_AT = "calibrated_at"
 
         const val DEFAULT_HOTSPOT_DELAY_MIN = 1.0f
         const val DEFAULT_MOBILE_DATA_DELAY_MIN = 1.0f

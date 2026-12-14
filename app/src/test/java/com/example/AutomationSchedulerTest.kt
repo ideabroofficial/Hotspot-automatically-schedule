@@ -1,8 +1,7 @@
 package com.example
 
+import android.app.AlarmManager
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.PrefsManager
 import com.example.receiver.AutomationActions
@@ -17,7 +16,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -25,6 +23,7 @@ class AutomationSchedulerTest {
 
     private lateinit var context: Context
     private lateinit var prefs: PrefsManager
+    private lateinit var alarmManager: AlarmManager
 
     private var hotspotRestores = 0
     private var mobileDataRestores = 0
@@ -38,8 +37,10 @@ class AutomationSchedulerTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         prefs = PrefsManager(context)
+        alarmManager = context.getSystemService(AlarmManager::class.java)
+
         prefs.setMasterEnabled(true)
-        prefs.setHotspotDelayMinutes(1.0f)
+        prefs.setHotspotDelayMinutes(0.5f)
         prefs.setMobileDataDelayMinutes(1.0f)
         prefs.setAirplaneDelayMinutes(3.0f)
         prefs.setWasAirplaneModeOn(false)
@@ -51,7 +52,7 @@ class AutomationSchedulerTest {
         fakeHotspotOn = true
         fakeMobileDataOn = true
 
-        AutomationScheduler.resetForTest(Handler(Looper.getMainLooper()))
+        AutomationScheduler.resetForTest(context)
         AutomationScheduler.permissionCheckOverride = { true }
         AutomationScheduler.airplaneStateOverride = { fakeAirplaneOn }
         AutomationScheduler.hotspotStateOverride = { fakeHotspotOn }
@@ -73,87 +74,84 @@ class AutomationSchedulerTest {
 
     @After
     fun tearDown() {
-        AutomationScheduler.resetForTest()
+        AutomationScheduler.resetForTest(context)
     }
 
     @Test
-    fun `hotspot off schedules restore and cancels if restored early`() {
+    fun `hotspot off schedules exact alarm and cancels when restored early`() {
         fakeHotspotOn = false
         AutomationScheduler.onHotspotStateChanged(context, isEnabled = false)
-        assertTrue(AutomationScheduler.hasPendingHotspotTimer())
+        assertTrue(AutomationScheduler.hasPendingHotspotTimer(context))
+        assertEquals(1, shadowOf(alarmManager).scheduledAlarms.size)
 
-        // User turns hotspot back ON before 1 minute elapses
-        shadowOf(Looper.getMainLooper()).idleFor(30, TimeUnit.SECONDS)
+        // Duplicate OFF event does not stack alarms
+        AutomationScheduler.onHotspotStateChanged(context, isEnabled = false)
+        assertEquals(1, shadowOf(alarmManager).scheduledAlarms.size)
+
+        // User turns hotspot back ON before timer expires
         fakeHotspotOn = true
         AutomationScheduler.onHotspotStateChanged(context, isEnabled = true)
-        assertFalse(AutomationScheduler.hasPendingHotspotTimer())
-
-        shadowOf(Looper.getMainLooper()).idleFor(60, TimeUnit.SECONDS)
+        assertFalse(AutomationScheduler.hasPendingHotspotTimer(context))
+        assertEquals(0, shadowOf(alarmManager).scheduledAlarms.size)
         assertEquals(0, hotspotRestores)
     }
 
     @Test
-    fun `hotspot off executes restore once after delay without stacking`() {
+    fun `hotspot alarm firing executes restore only when still off`() {
         fakeHotspotOn = false
         AutomationScheduler.onHotspotStateChanged(context, isEnabled = false)
-        AutomationScheduler.onHotspotStateChanged(context, isEnabled = false)
-        assertTrue(AutomationScheduler.hasPendingHotspotTimer())
+        assertTrue(AutomationScheduler.hasPendingHotspotTimer(context))
 
-        shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
+        AutomationScheduler.onHotspotAlarmFired(context)
         assertEquals(1, hotspotRestores)
-        assertFalse(AutomationScheduler.hasPendingHotspotTimer())
+        assertFalse(AutomationScheduler.hasPendingHotspotTimer(context))
     }
 
     @Test
-    fun `mobile data off executes restore after configured delay`() {
+    fun `mobile data alarm firing executes restore when still off`() {
         fakeMobileDataOn = false
         AutomationScheduler.onMobileDataStateChanged(context, isEnabled = false)
-        assertTrue(AutomationScheduler.hasPendingMobileDataTimer())
+        assertTrue(AutomationScheduler.hasPendingMobileDataTimer(context))
 
-        shadowOf(Looper.getMainLooper()).idleFor(59, TimeUnit.SECONDS)
-        assertEquals(0, mobileDataRestores)
-
-        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        AutomationScheduler.onMobileDataAlarmFired(context)
         assertEquals(1, mobileDataRestores)
+        assertFalse(AutomationScheduler.hasPendingMobileDataTimer(context))
     }
 
     @Test
-    fun `airplane mode only triggers on OFF to ON transition and cancels on manual OFF`() {
-        // Already OFF -> OFF should never schedule
+    fun `airplane mode only schedules on OFF to ON transition and cancels on manual OFF`() {
+        // OFF -> OFF should never schedule
         fakeAirplaneOn = false
         AutomationScheduler.onAirplaneModeChanged(context, isNowOn = false)
-        assertFalse(AutomationScheduler.hasPendingAirplaneTimer())
+        assertFalse(AutomationScheduler.hasPendingAirplaneTimer(context))
+        assertEquals(0, shadowOf(alarmManager).scheduledAlarms.size)
 
-        // Transition OFF -> ON schedules 3-minute timer
+        // OFF -> ON schedules exact alarm
         fakeAirplaneOn = true
         AutomationScheduler.onAirplaneModeChanged(context, isNowOn = true)
-        assertTrue(AutomationScheduler.hasPendingAirplaneTimer())
+        assertTrue(AutomationScheduler.hasPendingAirplaneTimer(context))
+        assertEquals(1, shadowOf(alarmManager).scheduledAlarms.size)
 
         // Duplicate ON -> ON does not restack
         AutomationScheduler.onAirplaneModeChanged(context, isNowOn = true)
-        assertTrue(AutomationScheduler.hasPendingAirplaneTimer())
+        assertEquals(1, shadowOf(alarmManager).scheduledAlarms.size)
 
-        // User manually turns Airplane Mode OFF at 2 minutes -> cancels timer
-        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.MINUTES)
+        // Manual OFF cancels exact alarm immediately
         fakeAirplaneOn = false
         AutomationScheduler.onAirplaneModeChanged(context, isNowOn = false)
-        assertFalse(AutomationScheduler.hasPendingAirplaneTimer())
-
-        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.MINUTES)
+        assertFalse(AutomationScheduler.hasPendingAirplaneTimer(context))
+        assertEquals(0, shadowOf(alarmManager).scheduledAlarms.size)
         assertEquals(0, airplaneAutoOffs)
     }
 
     @Test
-    fun `airplane mode continuous ON for full delay triggers auto off`() {
+    fun `airplane mode alarm firing triggers auto off only when still ON`() {
         fakeAirplaneOn = true
         AutomationScheduler.onAirplaneModeChanged(context, isNowOn = true)
-        assertTrue(AutomationScheduler.hasPendingAirplaneTimer())
+        assertTrue(AutomationScheduler.hasPendingAirplaneTimer(context))
 
-        shadowOf(Looper.getMainLooper()).idleFor(179, TimeUnit.SECONDS)
-        assertEquals(0, airplaneAutoOffs)
-
-        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        AutomationScheduler.onAirplaneAlarmFired(context)
         assertEquals(1, airplaneAutoOffs)
-        assertFalse(AutomationScheduler.hasPendingAirplaneTimer())
+        assertFalse(AutomationScheduler.hasPendingAirplaneTimer(context))
     }
 }

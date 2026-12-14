@@ -8,11 +8,14 @@
     <string name="perm_accessibility">Accessibility Service</string>
     <string name="perm_battery">Unrestricted Battery</string>
     <string name="perm_write_settings">Modify System Settings</string>
+    <string name="perm_exact_alarm">Alarms &amp; Reminders</string>
     <string name="timer_hotspot">Hotspot Restore Delay</string>
     <string name="timer_mobile_data">Mobile Data Restore Delay</string>
     <string name="timer_airplane">Airplane Mode Auto-Off</string>
     <string name="unit_min">min</string>
-    <string name="unit_sec">sec</string>
+    <string name="calibrate_tiles">Calibrate Tiles</string>
+    <string name="calibrating_tiles">Calibrating…</string>
+    <string name="calibrated_tiles">Calibrated ✓</string>
     <string name="master_label">System Guard</string>
     <string name="master_active">Active</string>
     <string name="master_inactive">Inactive</string>

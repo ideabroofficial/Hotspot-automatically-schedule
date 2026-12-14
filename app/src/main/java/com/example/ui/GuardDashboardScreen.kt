@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -39,13 +40,16 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AirplanemodeActive
+import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -99,12 +103,14 @@ fun GuardDashboardScreen(
     onOpenAccessibilitySettings: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onOpenWriteSettings: () -> Unit,
+    onOpenExactAlarmSettings: () -> Unit,
     onStepHotspot: (Int) -> Unit,
     onSetHotspot: (Float) -> Unit,
     onStepMobileData: (Int) -> Unit,
     onSetMobileData: (Float) -> Unit,
     onStepAirplane: (Int) -> Unit,
     onSetAirplane: (Float) -> Unit,
+    onCalibrateTiles: () -> Unit,
     onMasterToggleChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -136,14 +142,13 @@ fun GuardDashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 560.dp)
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 20.dp, vertical = 16.dp)
         ) {
             Column(
                 modifier = Modifier
-                    .weight(1f, fill = false)
+                    .weight(1f)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(20.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 TopStatusHeader(isConnected = uiState.isConnected)
 
@@ -151,10 +156,12 @@ fun GuardDashboardScreen(
                     accessibilityGranted = uiState.permissions.accessibilityEnabled,
                     batteryGranted = uiState.permissions.batteryUnrestricted,
                     writeSettingsGranted = uiState.permissions.writeSettingsGranted,
+                    exactAlarmsGranted = uiState.permissions.exactAlarmsGranted,
                     highlightMissing = uiState.highlightMissingPermissions,
                     onAccessibilityClick = onOpenAccessibilitySettings,
                     onBatteryClick = onRequestBatteryUnrestricted,
-                    onWriteSettingsClick = onOpenWriteSettings
+                    onWriteSettingsClick = onOpenWriteSettings,
+                    onExactAlarmsClick = onOpenExactAlarmSettings
                 )
 
                 TimersCard(
@@ -168,9 +175,18 @@ fun GuardDashboardScreen(
                     onStepAirplane = onStepAirplane,
                     onSetAirplane = onSetAirplane
                 )
+
+                CalibrateTilesButton(
+                    isCalibrated = uiState.isCalibrated,
+                    isCalibrating = uiState.isCalibrating,
+                    onClick = {
+                        focusManager.clearFocus()
+                        onCalibrateTiles()
+                    }
+                )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             MasterActivationBar(
                 isActive = uiState.isMasterEnabled,
@@ -286,10 +302,12 @@ private fun PermissionsCard(
     accessibilityGranted: Boolean,
     batteryGranted: Boolean,
     writeSettingsGranted: Boolean,
+    exactAlarmsGranted: Boolean,
     highlightMissing: Boolean,
     onAccessibilityClick: () -> Unit,
     onBatteryClick: () -> Unit,
-    onWriteSettingsClick: () -> Unit
+    onWriteSettingsClick: () -> Unit,
+    onExactAlarmsClick: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
@@ -332,6 +350,17 @@ private fun PermissionsCard(
                     testTag = "permission_write_settings_row",
                     onClick = onWriteSettingsClick
                 )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    HorizontalDivider(color = GuardBorder, thickness = 1.dp)
+                    PermissionRow(
+                        icon = Icons.Rounded.Alarm,
+                        label = stringResource(R.string.perm_exact_alarm),
+                        granted = exactAlarmsGranted,
+                        highlightError = highlightMissing && !exactAlarmsGranted,
+                        testTag = "permission_exact_alarm_row",
+                        onClick = onExactAlarmsClick
+                    )
+                }
             }
         }
     }
@@ -369,7 +398,7 @@ private fun PermissionRow(
             .background(rowHighlight)
             .clickable(onClick = onClick)
             .testTag(testTag)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -380,7 +409,7 @@ private fun PermissionRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(34.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(badgeBg),
                 contentAlignment = Alignment.Center
@@ -507,7 +536,7 @@ private fun TimerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -518,7 +547,7 @@ private fun TimerRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(34.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(GuardSurfaceElevated),
                 contentAlignment = Alignment.Center
@@ -568,7 +597,7 @@ private fun TimerRow(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.widthIn(min = 56.dp)
+                modifier = Modifier.widthIn(min = 64.dp)
             ) {
                 BasicTextField(
                     value = textValue,
@@ -597,7 +626,7 @@ private fun TimerRow(
                         onDone = { focusManager.clearFocus() }
                     ),
                     modifier = Modifier
-                        .width(34.dp)
+                        .width(38.dp)
                         .testTag("${testTagPrefix}_delay_input")
                         .onFocusChanged { focusState ->
                             isFocused = focusState.isFocused
@@ -635,6 +664,80 @@ private fun TimerRow(
                     modifier = Modifier.size(18.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun CalibrateTilesButton(
+    isCalibrated: Boolean,
+    isCalibrating: Boolean,
+    onClick: () -> Unit
+) {
+    val borderColor by animateColorAsState(
+        targetValue = if (isCalibrated && !isCalibrating) {
+            GuardEmerald.copy(alpha = 0.45f)
+        } else {
+            GuardBorder
+        },
+        animationSpec = spring(),
+        label = "calibrateBorder"
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (isCalibrated && !isCalibrating) GuardEmeraldMuted else GuardSurface,
+        animationSpec = spring(),
+        label = "calibrateBg"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (isCalibrated && !isCalibrating) GuardEmerald else GuardTextPrimary,
+        animationSpec = spring(),
+        label = "calibrateContent"
+    )
+
+    val label = when {
+        isCalibrating -> stringResource(R.string.calibrating_tiles)
+        isCalibrated -> stringResource(R.string.calibrated_tiles)
+        else -> stringResource(R.string.calibrate_tiles)
+    }
+
+    Surface(
+        onClick = onClick,
+        enabled = !isCalibrating,
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("calibrate_tiles_button"),
+        shape = RoundedCornerShape(14.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (isCalibrating) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = GuardEmerald
+                )
+            } else {
+                Icon(
+                    imageVector = if (isCalibrated) Icons.Rounded.Check else Icons.Rounded.CenterFocusWeak,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = contentColor
+            )
         }
     }
 }
@@ -735,15 +838,10 @@ private fun MasterActivationBar(
 }
 
 private fun formatMinutes(minutes: Float): String {
-    val rounded = kotlin.math.round(minutes)
-    return if (abs(minutes - rounded) < 0.01f) {
-        rounded.toInt().toString()
+    val oneDec = kotlin.math.round(minutes * 10f) / 10f
+    return if (abs(minutes - oneDec) < 0.01f) {
+        String.format(java.util.Locale.US, "%.1f", oneDec)
     } else {
-        val oneDec = kotlin.math.round(minutes * 10f) / 10f
-        if (abs(minutes - oneDec) < 0.01f) {
-            oneDec.toString()
-        } else {
-            String.format(java.util.Locale.US, "%.2f", minutes).trimEnd('0').trimEnd('.')
-        }
+        String.format(java.util.Locale.US, "%.2f", minutes).trimEnd('0').trimEnd('.')
     }
 }

@@ -1,10 +1,12 @@
 package com.example.util
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.AlarmManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
@@ -13,10 +15,11 @@ import com.example.service.ConnectivityGuardService
 data class PermissionStatus(
     val accessibilityEnabled: Boolean = false,
     val batteryUnrestricted: Boolean = false,
-    val writeSettingsGranted: Boolean = false
+    val writeSettingsGranted: Boolean = false,
+    val exactAlarmsGranted: Boolean = true
 ) {
     val allGranted: Boolean
-        get() = accessibilityEnabled && batteryUnrestricted && writeSettingsGranted
+        get() = accessibilityEnabled && batteryUnrestricted && writeSettingsGranted && exactAlarmsGranted
 }
 
 object PermissionUtils {
@@ -24,7 +27,8 @@ object PermissionUtils {
     fun getPermissionStatus(context: Context): PermissionStatus = PermissionStatus(
         accessibilityEnabled = isAccessibilityServiceEnabled(context),
         batteryUnrestricted = isBatteryOptimizationIgnored(context),
-        writeSettingsGranted = canWriteSystemSettings(context)
+        writeSettingsGranted = canWriteSystemSettings(context),
+        exactAlarmsGranted = canScheduleExactAlarms(context)
     )
 
     fun allPermissionsGranted(context: Context): Boolean =
@@ -80,6 +84,12 @@ object PermissionUtils {
     fun canWriteSystemSettings(context: Context): Boolean =
         Settings.System.canWrite(context)
 
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val am = context.getSystemService(AlarmManager::class.java) ?: return true
+        return am.canScheduleExactAlarms()
+    }
+
     fun accessibilitySettingsIntent(): Intent =
         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
 
@@ -97,4 +107,14 @@ object PermissionUtils {
             Settings.ACTION_MANAGE_WRITE_SETTINGS,
             Uri.parse("package:${context.packageName}")
         )
+
+    fun exactAlarmSettingsIntent(context: Context): Intent =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.parse("package:${context.packageName}")
+            )
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        }
 }

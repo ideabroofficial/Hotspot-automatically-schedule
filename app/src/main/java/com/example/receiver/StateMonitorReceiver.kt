@@ -1,12 +1,16 @@
 package com.example.receiver
 
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Handler
-import android.os.Looper
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.annotation.VisibleForTesting
 import com.example.data.PrefsManager
+import com.example.data.TileTarget
 import com.example.service.ConnectivityGuardService
 import com.example.util.PermissionUtils
 import com.example.util.SystemStateUtils
@@ -50,6 +54,30 @@ class StateMonitorReceiver : BroadcastReceiver() {
             android.net.ConnectivityManager.CONNECTIVITY_ACTION -> {
                 AutomationScheduler.evaluateMobileDataState(appContext)
             }
+
+            AutomationScheduler.ACTION_ALARM_HOTSPOT -> {
+                acquireBriefWakeLock(appContext)
+                AutomationScheduler.onHotspotAlarmFired(appContext)
+            }
+
+            AutomationScheduler.ACTION_ALARM_MOBILE_DATA -> {
+                acquireBriefWakeLock(appContext)
+                AutomationScheduler.onMobileDataAlarmFired(appContext)
+            }
+
+            AutomationScheduler.ACTION_ALARM_AIRPLANE -> {
+                acquireBriefWakeLock(appContext)
+                AutomationScheduler.onAirplaneAlarmFired(appContext)
+            }
+        }
+    }
+
+    private fun acquireBriefWakeLock(context: Context) {
+        try {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkGuard:AlarmHandoff")
+            wl.acquire(10_000L)
+        } catch (_: Exception) {
         }
     }
 
@@ -66,10 +94,13 @@ interface AutomationActions {
 
 object AutomationScheduler {
 
-    private var handler: Handler = Handler(Looper.getMainLooper())
-    private var hotspotRunnable: Runnable? = null
-    private var mobileDataRunnable: Runnable? = null
-    private var airplaneRunnable: Runnable? = null
+    const val ACTION_ALARM_HOTSPOT = "com.example.action.ALARM_HOTSPOT"
+    const val ACTION_ALARM_MOBILE_DATA = "com.example.action.ALARM_MOBILE_DATA"
+    const val ACTION_ALARM_AIRPLANE = "com.example.action.ALARM_AIRPLANE"
+
+    private const val REQ_HOTSPOT = 1001
+    private const val REQ_MOBILE_DATA = 1002
+    private const val REQ_AIRPLANE = 1003
 
     @VisibleForTesting
     internal var actionsOverride: AutomationActions? = null
@@ -108,6 +139,7 @@ object AutomationScheduler {
     fun onBootOrUpdate(context: Context) {
         val appContext = context.applicationContext
         val prefs = PrefsManager(appContext)
+        prefs.clearAllPendingAlarms()
         prefs.setWasAirplaneModeOn(isAirplaneOn(appContext))
         evaluateAllStates(appContext)
     }
@@ -124,7 +156,7 @@ object AutomationScheduler {
         val prefs = PrefsManager(appContext)
         prefs.setWasAirplaneModeOn(isAirplaneOn(appContext))
         if (!enabled) {
-            cancelAllTimers()
+            cancelAllTimers(appContext)
             return
         }
         evaluateAllStates(appContext)
@@ -133,13 +165,13 @@ object AutomationScheduler {
     fun evaluateAllStates(context: Context) {
         val appContext = context.applicationContext
         if (!isGuardActive(appContext)) {
-            cancelAllTimers()
+            cancelAllTimers(appContext)
             return
         }
 
         if (isAirplaneOn(appContext)) {
-            cancelHotspotTimer()
-            cancelMobileDataTimer()
+            cancelHotspotTimer(appContext)
+            cancelMobileDataTimer(appContext)
             return
         }
 
@@ -160,59 +192,53 @@ object AutomationScheduler {
     fun onHotspotStateChanged(context: Context, isEnabled: Boolean) {
         val appContext = context.applicationContext
         if (!isGuardActive(appContext) || isAirplaneOn(appContext)) {
-            cancelHotspotTimer()
+            cancelHotspotTimer(appContext)
             return
         }
 
         if (isEnabled) {
-            cancelHotspotTimer()
+            cancelHotspotTimer(appContext)
             return
         }
 
-        // Prevent duplicate timers from stacking when Hotspot is already OFF
-        if (hotspotRunnable != null) return
+        if (hasPendingAlarm(appContext, ACTION_ALARM_HOTSPOT, REQ_HOTSPOT, TileTarget.HOTSPOT)) {
+            return
+        }
 
         val delayMs = PrefsManager(appContext).getHotspotDelayMillis()
-        val runnable = Runnable {
-            hotspotRunnable = null
-            if (isGuardActive(appContext) &&
-                !isAirplaneOn(appContext) &&
-                !isHotspotOn(appContext)
-            ) {
-                actions()?.restoreHotspot()
-            }
-        }
-        hotspotRunnable = runnable
-        handler.postDelayed(runnable, delayMs)
+        scheduleExactAlarm(
+            context = appContext,
+            action = ACTION_ALARM_HOTSPOT,
+            requestCode = REQ_HOTSPOT,
+            target = TileTarget.HOTSPOT,
+            delayMs = delayMs
+        )
     }
 
     fun onMobileDataStateChanged(context: Context, isEnabled: Boolean) {
         val appContext = context.applicationContext
         if (!isGuardActive(appContext) || isAirplaneOn(appContext)) {
-            cancelMobileDataTimer()
+            cancelMobileDataTimer(appContext)
             return
         }
 
         if (isEnabled) {
-            cancelMobileDataTimer()
+            cancelMobileDataTimer(appContext)
             return
         }
 
-        // Prevent duplicate timers from stacking when Mobile Data is already OFF
-        if (mobileDataRunnable != null) return
+        if (hasPendingAlarm(appContext, ACTION_ALARM_MOBILE_DATA, REQ_MOBILE_DATA, TileTarget.MOBILE_DATA)) {
+            return
+        }
 
         val delayMs = PrefsManager(appContext).getMobileDataDelayMillis()
-        val runnable = Runnable {
-            mobileDataRunnable = null
-            if (isGuardActive(appContext) &&
-                !isAirplaneOn(appContext) &&
-                !isMobileDataOn(appContext)
-            ) {
-                actions()?.restoreMobileData()
-            }
-        }
-        mobileDataRunnable = runnable
-        handler.postDelayed(runnable, delayMs)
+        scheduleExactAlarm(
+            context = appContext,
+            action = ACTION_ALARM_MOBILE_DATA,
+            requestCode = REQ_MOBILE_DATA,
+            target = TileTarget.MOBILE_DATA,
+            delayMs = delayMs
+        )
     }
 
     fun onAirplaneModeChanged(context: Context, isNowOn: Boolean) {
@@ -222,69 +248,170 @@ object AutomationScheduler {
         prefs.setWasAirplaneModeOn(isNowOn)
 
         if (!isNowOn) {
-            // User turned Airplane Mode OFF manually (or auto-off completed): immediately cancel timer
-            cancelAirplaneTimer()
+            cancelAirplaneTimer(appContext)
             evaluateAllStates(appContext)
             return
         }
 
-        // Airplane Mode is ON: suppress individual Hotspot/Data restore timers until resolved
-        cancelHotspotTimer()
-        cancelMobileDataTimer()
+        cancelHotspotTimer(appContext)
+        cancelMobileDataTimer(appContext)
 
         if (!isGuardActive(appContext)) {
-            cancelAirplaneTimer()
+            cancelAirplaneTimer(appContext)
             return
         }
 
         // STRICT RULE: Only trigger when Airplane Mode transitions from OFF -> ON
-        if (!wasOn && isNowOn && airplaneRunnable == null) {
+        if (!wasOn &&
+            isNowOn &&
+            !hasPendingAlarm(appContext, ACTION_ALARM_AIRPLANE, REQ_AIRPLANE, TileTarget.AIRPLANE_MODE)
+        ) {
             val delayMs = prefs.getAirplaneDelayMillis()
-            val runnable = Runnable {
-                airplaneRunnable = null
-                if (isGuardActive(appContext) && isAirplaneOn(appContext)) {
-                    actions()?.turnOffAirplaneMode()
-                }
-            }
-            airplaneRunnable = runnable
-            handler.postDelayed(runnable, delayMs)
+            scheduleExactAlarm(
+                context = appContext,
+                action = ACTION_ALARM_AIRPLANE,
+                requestCode = REQ_AIRPLANE,
+                target = TileTarget.AIRPLANE_MODE,
+                delayMs = delayMs
+            )
         }
     }
 
-    fun cancelHotspotTimer() {
-        hotspotRunnable?.let { handler.removeCallbacks(it) }
-        hotspotRunnable = null
+    fun onHotspotAlarmFired(context: Context) {
+        val appContext = context.applicationContext
+        PrefsManager(appContext).setPendingAlarmTriggerAt(TileTarget.HOTSPOT, 0L)
+        if (isGuardActive(appContext) && !isAirplaneOn(appContext) && !isHotspotOn(appContext)) {
+            actions()?.restoreHotspot()
+        }
     }
 
-    fun cancelMobileDataTimer() {
-        mobileDataRunnable?.let { handler.removeCallbacks(it) }
-        mobileDataRunnable = null
+    fun onMobileDataAlarmFired(context: Context) {
+        val appContext = context.applicationContext
+        PrefsManager(appContext).setPendingAlarmTriggerAt(TileTarget.MOBILE_DATA, 0L)
+        if (isGuardActive(appContext) && !isAirplaneOn(appContext) && !isMobileDataOn(appContext)) {
+            actions()?.restoreMobileData()
+        }
     }
 
-    fun cancelAirplaneTimer() {
-        airplaneRunnable?.let { handler.removeCallbacks(it) }
-        airplaneRunnable = null
+    fun onAirplaneAlarmFired(context: Context) {
+        val appContext = context.applicationContext
+        PrefsManager(appContext).setPendingAlarmTriggerAt(TileTarget.AIRPLANE_MODE, 0L)
+        if (isGuardActive(appContext) && isAirplaneOn(appContext)) {
+            actions()?.turnOffAirplaneMode()
+        }
     }
 
-    fun cancelAllTimers() {
-        cancelHotspotTimer()
-        cancelMobileDataTimer()
-        cancelAirplaneTimer()
+    fun cancelHotspotTimer(context: Context) {
+        cancelExactAlarm(context, ACTION_ALARM_HOTSPOT, REQ_HOTSPOT, TileTarget.HOTSPOT)
+    }
+
+    fun cancelMobileDataTimer(context: Context) {
+        cancelExactAlarm(context, ACTION_ALARM_MOBILE_DATA, REQ_MOBILE_DATA, TileTarget.MOBILE_DATA)
+    }
+
+    fun cancelAirplaneTimer(context: Context) {
+        cancelExactAlarm(context, ACTION_ALARM_AIRPLANE, REQ_AIRPLANE, TileTarget.AIRPLANE_MODE)
+    }
+
+    fun cancelAllTimers(context: Context) {
+        cancelHotspotTimer(context)
+        cancelMobileDataTimer(context)
+        cancelAirplaneTimer(context)
+    }
+
+    private fun scheduleExactAlarm(
+        context: Context,
+        action: String,
+        requestCode: Int,
+        target: TileTarget,
+        delayMs: Long
+    ) {
+        val am = context.getSystemService(AlarmManager::class.java) ?: return
+        val intent = Intent(context, StateMonitorReceiver::class.java).apply {
+            this.action = action
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs
+        PrefsManager(context).setPendingAlarmTriggerAt(target, triggerAt)
+
+        try {
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        } catch (_: SecurityException) {
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        }
+    }
+
+    private fun cancelExactAlarm(
+        context: Context,
+        action: String,
+        requestCode: Int,
+        target: TileTarget
+    ) {
+        PrefsManager(context).setPendingAlarmTriggerAt(target, 0L)
+        val am = context.getSystemService(AlarmManager::class.java)
+        val intent = Intent(context, StateMonitorReceiver::class.java).apply {
+            this.action = action
+        }
+        val existingPi = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (existingPi != null) {
+            am?.cancel(existingPi)
+            existingPi.cancel()
+        }
+    }
+
+    private fun hasPendingAlarm(
+        context: Context,
+        action: String,
+        requestCode: Int,
+        target: TileTarget
+    ): Boolean {
+        val triggerAt = PrefsManager(context).getPendingAlarmTriggerAt(target)
+        if (triggerAt <= SystemClock.elapsedRealtime()) {
+            return false
+        }
+        val intent = Intent(context, StateMonitorReceiver::class.java).apply {
+            this.action = action
+        }
+        val existingPi = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        return existingPi != null
     }
 
     @VisibleForTesting
-    internal fun hasPendingHotspotTimer(): Boolean = hotspotRunnable != null
+    internal fun hasPendingHotspotTimer(context: Context): Boolean =
+        hasPendingAlarm(context, ACTION_ALARM_HOTSPOT, REQ_HOTSPOT, TileTarget.HOTSPOT)
 
     @VisibleForTesting
-    internal fun hasPendingMobileDataTimer(): Boolean = mobileDataRunnable != null
+    internal fun hasPendingMobileDataTimer(context: Context): Boolean =
+        hasPendingAlarm(context, ACTION_ALARM_MOBILE_DATA, REQ_MOBILE_DATA, TileTarget.MOBILE_DATA)
 
     @VisibleForTesting
-    internal fun hasPendingAirplaneTimer(): Boolean = airplaneRunnable != null
+    internal fun hasPendingAirplaneTimer(context: Context): Boolean =
+        hasPendingAlarm(context, ACTION_ALARM_AIRPLANE, REQ_AIRPLANE, TileTarget.AIRPLANE_MODE)
 
     @VisibleForTesting
-    internal fun resetForTest(customHandler: Handler = Handler(Looper.getMainLooper())) {
-        cancelAllTimers()
-        handler = customHandler
+    internal fun resetForTest(context: Context) {
+        cancelAllTimers(context)
         actionsOverride = null
         permissionCheckOverride = null
         airplaneStateOverride = null

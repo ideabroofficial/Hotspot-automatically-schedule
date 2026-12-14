@@ -42,12 +42,16 @@ class MainActivity : ComponentActivity() {
                     onOpenWriteSettings = {
                         launchSettingsIntent(PermissionUtils.writeSettingsIntent(this))
                     },
+                    onOpenExactAlarmSettings = {
+                        launchSettingsIntent(PermissionUtils.exactAlarmSettingsIntent(this))
+                    },
                     onStepHotspot = viewModel::stepHotspotDelay,
                     onSetHotspot = viewModel::setHotspotDelay,
                     onStepMobileData = viewModel::stepMobileDataDelay,
                     onSetMobileData = viewModel::setMobileDataDelay,
                     onStepAirplane = viewModel::stepAirplaneDelay,
                     onSetAirplane = viewModel::setAirplaneDelay,
+                    onCalibrateTiles = viewModel::onCalibrateTilesClicked,
                     onMasterToggleChanged = viewModel::onMasterToggleChanged
                 )
             }
