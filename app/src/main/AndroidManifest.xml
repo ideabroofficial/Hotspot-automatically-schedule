@@ -58,6 +58,7 @@
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.AIRPLANE_MODE" />
+                <action android:name="android.intent.action.USER_PRESENT" />
                 <action android:name="com.example.action.ALARM_HOTSPOT" />
                 <action android:name="com.example.action.ALARM_MOBILE_DATA" />
                 <action android:name="com.example.action.ALARM_AIRPLANE" />

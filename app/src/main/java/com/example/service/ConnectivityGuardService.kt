@@ -25,7 +25,10 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
-import com.example.ai.GeminiVisionMapper
+import com.example.ai.AgentAction
+import com.example.ai.AgentActionType
+import com.example.ai.AgentGoal
+import com.example.ai.GeminiVisionClient
 import com.example.ai.TileCoordinate
 import com.example.ai.TileMappingResult
 import com.example.data.PrefsManager
@@ -36,6 +39,7 @@ import com.example.receiver.StateMonitorReceiver
 import com.example.util.PermissionUtils
 import com.example.util.SystemStateUtils
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ConnectivityGuardService : AccessibilityService(), AutomationActions {
 
@@ -49,20 +53,33 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             RESTORE_MOBILE_DATA -> TileTarget.MOBILE_DATA
             TURN_OFF_AIRPLANE_MODE -> TileTarget.AIRPLANE_MODE
         }
+
+        fun toAgentGoal(): AgentGoal = when (this) {
+            RESTORE_HOTSPOT -> AgentGoal.ENABLE_HOTSPOT
+            RESTORE_MOBILE_DATA -> AgentGoal.ENABLE_MOBILE_DATA
+            TURN_OFF_AIRPLANE_MODE -> AgentGoal.DISABLE_AIRPLANE_MODE
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private val aiExecutor = Executors.newSingleThreadExecutor()
     private val taskQueue = ArrayDeque<TaskType>()
-    private var isExecutingTask = false
-    private var isCalibrating = false
+    private val pendingTasksAwaitingUnlock = mutableListOf<TaskType>()
+    private val isAgentRunning = AtomicBoolean(false)
 
+    private var isCalibrating = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var shouldRelockAfterBatch = false
 
+    // Proactive QS Layout Watcher state
+    private var wasInQuickSettings = false
+    private var userEditedQuickSettings = false
+    private var deferredWatcherSyncRunnable: Runnable? = null
+    private var deferredNetworkSyncRunnable: Runnable? = null
+
     private var dynamicReceiver: StateMonitorReceiver? = null
     private var settingsObserver: ContentObserver? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var internetNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -72,7 +89,58 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Window state/content is inspected on demand during Quick Settings automation.
+        if (event == null) return
+        if (isAgentRunning.get() || isCalibrating) return
+
+        val eventType = event.eventType
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            return
+        }
+
+        val eventPkg = event.packageName?.toString()?.lowercase().orEmpty()
+        val systemUiVisible = eventPkg.contains("systemui") || hasSystemUiWindow()
+
+        if (systemUiVisible && eventPkg.contains("systemui")) {
+            val eventText = buildString {
+                event.text?.forEach { append(it).append(' ') }
+                event.contentDescription?.let { append(it).append(' ') }
+            }.lowercase()
+
+            val inEditMode = QS_EDIT_KEYWORDS.any { eventText.contains(it) } ||
+                hasQsEditModeInSystemUi()
+            val inQsShade = inEditMode ||
+                QS_SHADE_KEYWORDS.any { eventText.contains(it) } ||
+                hasQuickSettingsTilesVisible()
+
+            if (inQsShade) {
+                wasInQuickSettings = true
+                cancelDeferredWatcherSync()
+            }
+            if (inEditMode) {
+                userEditedQuickSettings = true
+                PrefsManager(this).setNeedsAiRecalibration(true)
+            }
+            return
+        }
+
+        // User exited Quick Settings / SystemUI
+        if (wasInQuickSettings && !systemUiVisible && eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            val edited = userEditedQuickSettings
+            wasInQuickSettings = false
+            userEditedQuickSettings = false
+
+            val prefs = PrefsManager(this)
+            if (edited) {
+                prefs.setNeedsAiRecalibration(true)
+            }
+
+            if (prefs.needsAiRecalibration() && SystemStateUtils.hasActiveInternet(this)) {
+                scheduleWatcherDeferredSync()
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -93,9 +161,14 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     private fun cleanup() {
         unregisterMonitors()
         handler.removeCallbacksAndMessages(null)
+        deferredWatcherSyncRunnable = null
+        deferredNetworkSyncRunnable = null
         taskQueue.clear()
-        isExecutingTask = false
+        pendingTasksAwaitingUnlock.clear()
+        isAgentRunning.set(false)
         isCalibrating = false
+        wasInQuickSettings = false
+        userEditedQuickSettings = false
         releaseWakeLock()
         if (instance === this) {
             instance = null
@@ -109,6 +182,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         val filter = IntentFilter().apply {
             addAction(SystemStateUtils.ACTION_WIFI_AP_STATE_CHANGED)
             addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED)
+            addAction(Intent.ACTION_USER_PRESENT)
             @Suppress("DEPRECATION")
             addAction(ConnectivityManager.CONNECTIVITY_ACTION)
         }
@@ -157,16 +231,18 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         } catch (_: Exception) {
         }
 
+        // Layer 3: Persistent Internet NetworkCallback for deferred AI Vision sync & state evaluation
         try {
             val cm = getSystemService(ConnectivityManager::class.java)
             if (cm != null) {
                 val request = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build()
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         handler.post {
                             AutomationScheduler.evaluateMobileDataState(this@ConnectivityGuardService)
+                            scheduleDeferredNetworkSyncIfNeeded()
                         }
                     }
 
@@ -177,7 +253,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                     }
                 }
                 cm.registerNetworkCallback(request, callback)
-                networkCallback = callback
+                internetNetworkCallback = callback
             }
         } catch (_: Exception) {
         }
@@ -200,22 +276,108 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         }
         settingsObserver = null
 
-        networkCallback?.let {
+        internetNetworkCallback?.let {
             try {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
             } catch (_: Exception) {
             }
         }
-        networkCallback = null
+        internetNetworkCallback = null
     }
 
     // -------------------------------------------------------------------------
-    // Calibration Flow (Single Screenshot -> Gemini Vision -> SharedPreferences)
+    // Proactive Watcher & Layer 3 Deferred AI Vision Sync
+    // -------------------------------------------------------------------------
+
+    private fun cancelDeferredWatcherSync() {
+        deferredWatcherSyncRunnable?.let { handler.removeCallbacks(it) }
+        deferredWatcherSyncRunnable = null
+    }
+
+    private fun scheduleWatcherDeferredSync() {
+        cancelDeferredWatcherSync()
+        val runnable = Runnable {
+            deferredWatcherSyncRunnable = null
+            runSilentAiPixelSync()
+        }
+        deferredWatcherSyncRunnable = runnable
+        handler.postDelayed(runnable, WATCHER_SYNC_DELAY_MS)
+    }
+
+    private fun scheduleDeferredNetworkSyncIfNeeded() {
+        val prefs = PrefsManager(this)
+        if (!prefs.needsAiRecalibration()) return
+        if (!prefs.isMasterEnabled() || !PermissionUtils.allPermissionsGranted(this)) return
+
+        deferredNetworkSyncRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable {
+            deferredNetworkSyncRunnable = null
+            runSilentAiPixelSync()
+        }
+        deferredNetworkSyncRunnable = runnable
+        handler.postDelayed(runnable, NETWORK_RESTORE_SYNC_DELAY_MS)
+    }
+
+    private fun runSilentAiPixelSync() {
+        val prefs = PrefsManager(this)
+        if (!prefs.needsAiRecalibration()) return
+        if (!prefs.isMasterEnabled() || !PermissionUtils.allPermissionsGranted(this)) return
+        if (!SystemStateUtils.hasActiveInternet(this)) return
+        if (!isScreenInteractiveAndUnlocked()) return
+        if (isCalibrating || taskQueue.isNotEmpty() || !isAgentRunning.compareAndSet(false, true)) return
+
+        performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        handler.postDelayed({
+            if (!isScreenInteractiveAndUnlocked()) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                isAgentRunning.set(false)
+                return@postDelayed
+            }
+            val nodeFallback = scanAllTileBounds(page = 0)
+            captureQuickSettingsBitmap { bitmap ->
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                if (bitmap == null) {
+                    saveMappingWithFallback(null, nodeFallback)
+                    isAgentRunning.set(false)
+                    return@captureQuickSettingsBitmap
+                }
+
+                val (screenW, screenH) = getRealScreenSize()
+                aiExecutor.execute {
+                    val aiResult = try {
+                        GeminiVisionClient.mapQuickSettingsTiles(
+                            screenshot = bitmap,
+                            screenWidth = screenW,
+                            screenHeight = screenH,
+                            pageIndex = 0
+                        )
+                    } finally {
+                        bitmap.recycle()
+                    }
+
+                    val saved = saveMappingWithFallback(aiResult, nodeFallback)
+                    if (saved && aiResult != null) {
+                        PrefsManager(this).setNeedsAiRecalibration(false)
+                    }
+
+                    handler.post {
+                        isAgentRunning.set(false)
+                        if (taskQueue.isNotEmpty() && isAgentRunning.compareAndSet(false, true)) {
+                            prepareWakeAndStartNext()
+                        }
+                    }
+                }
+            }
+        }, CALIBRATE_OPEN_DELAY_MS)
+    }
+
+    // -------------------------------------------------------------------------
+    // Manual Calibration Flow (Button -> Gemini Vision -> SharedPreferences)
     // -------------------------------------------------------------------------
 
     fun calibrateQuickSettings(onComplete: (Boolean) -> Unit) {
         handler.post {
-            if (isCalibrating) {
+            if (isCalibrating || !isAgentRunning.compareAndSet(false, true)) {
                 onComplete(false)
                 return@post
             }
@@ -229,6 +391,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                     if (bitmap == null) {
                         val saved = saveMappingWithFallback(null, nodeFallback)
                         isCalibrating = false
+                        isAgentRunning.set(false)
                         onComplete(saved)
                         return@captureQuickSettingsBitmap
                     }
@@ -236,7 +399,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                     val (screenW, screenH) = getRealScreenSize()
                     aiExecutor.execute {
                         val aiResult = try {
-                            GeminiVisionMapper.mapQuickSettingsTiles(
+                            GeminiVisionClient.mapQuickSettingsTiles(
                                 screenshot = bitmap,
                                 screenWidth = screenW,
                                 screenHeight = screenH,
@@ -247,9 +410,16 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                         }
 
                         val saved = saveMappingWithFallback(aiResult, nodeFallback)
+                        if (saved && aiResult != null) {
+                            PrefsManager(this).setNeedsAiRecalibration(false)
+                        }
                         handler.post {
                             isCalibrating = false
+                            isAgentRunning.set(false)
                             onComplete(saved)
+                            if (taskQueue.isNotEmpty() && isAgentRunning.compareAndSet(false, true)) {
+                                prepareWakeAndStartNext()
+                            }
                         }
                     }
                 }
@@ -311,7 +481,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     }
 
     // -------------------------------------------------------------------------
-    // AutomationActions & Lock-Screen Wake / Relock Queue
+    // AutomationActions & Lock-Screen Wake / Unlock Resume Queue
     // -------------------------------------------------------------------------
 
     override fun restoreHotspot() {
@@ -326,15 +496,61 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         enqueueTask(TaskType.TURN_OFF_AIRPLANE_MODE)
     }
 
-    private fun enqueueTask(task: TaskType) {
+    override fun onUserUnlocked() {
         handler.post {
-            if (!taskQueue.contains(task)) {
-                taskQueue.addLast(task)
+            if (pendingTasksAwaitingUnlock.isEmpty()) return@post
+            val toResume = pendingTasksAwaitingUnlock.toList()
+            pendingTasksAwaitingUnlock.clear()
+            for (task in toResume) {
+                if (isTaskGuardEnabled(task) && !isTargetAchieved(task) && !taskQueue.contains(task)) {
+                    taskQueue.addLast(task)
+                }
             }
-            if (!isExecutingTask) {
+            if (taskQueue.isNotEmpty() && isAgentRunning.compareAndSet(false, true)) {
                 prepareWakeAndStartNext()
             }
         }
+    }
+
+    private fun enqueueTask(task: TaskType) {
+        handler.post {
+            val prefs = PrefsManager(this)
+            if (!prefs.isMasterEnabled() ||
+                !PermissionUtils.allPermissionsGranted(this) ||
+                !isTaskGuardEnabled(task)
+            ) {
+                return@post
+            }
+
+            if (!taskQueue.contains(task)) {
+                taskQueue.addLast(task)
+            }
+            if (isAgentRunning.compareAndSet(false, true)) {
+                prepareWakeAndStartNext()
+            }
+        }
+    }
+
+    private fun isTaskGuardEnabled(task: TaskType): Boolean {
+        val prefs = PrefsManager(this)
+        return when (task) {
+            TaskType.RESTORE_HOTSPOT -> prefs.isHotspotGuardEnabled()
+            TaskType.RESTORE_MOBILE_DATA -> prefs.isMobileDataGuardEnabled()
+            TaskType.TURN_OFF_AIRPLANE_MODE -> prefs.isAirplaneGuardEnabled()
+        }
+    }
+
+    private fun isGuardAndTaskAllowed(task: TaskType): Boolean {
+        val prefs = PrefsManager(this)
+        return prefs.isMasterEnabled() &&
+            PermissionUtils.allPermissionsGranted(this) &&
+            isTaskGuardEnabled(task)
+    }
+
+    private fun isScreenInteractiveAndUnlocked(): Boolean {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        return pm?.isInteractive != false && km?.isDeviceLocked != true
     }
 
     private fun prepareWakeAndStartNext() {
@@ -351,16 +567,27 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
 
         val pm = getSystemService(PowerManager::class.java)
         val km = getSystemService(KeyguardManager::class.java)
-        val isScreenOff = pm?.isInteractive == false
-        val isLocked = km?.isKeyguardLocked == true
 
-        if ((isScreenOff || isLocked) && !shouldRelockAfterBatch) {
+        // Edge Case 1: Secure Lock Screen (PIN / Pattern / Password / Biometric)
+        if (km?.isDeviceLocked == true) {
+            val next = taskQueue.removeFirstOrNull()
+            if (next != null) {
+                pauseForUnlock(next)
+            } else {
+                isAgentRunning.set(false)
+            }
+            return
+        }
+
+        val isScreenOff = pm?.isInteractive == false
+        val isSwipeLocked = km?.isKeyguardLocked == true
+
+        if ((isScreenOff || isSwipeLocked) && !shouldRelockAfterBatch) {
             shouldRelockAfterBatch = true
             acquireScreenWakeLock()
         }
 
         if (isScreenOff) {
-            isExecutingTask = true
             handler.postDelayed({
                 processNextTask()
             }, WAKE_SETTLE_DELAY_MS)
@@ -382,18 +609,51 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             return
         }
 
-        isExecutingTask = true
-        runTaskAttempt(task = next, consecutiveFailures = 0)
+        if (!isTaskGuardEnabled(next) || isTargetAchieved(next)) {
+            if (isTargetAchieved(next)) {
+                onTaskCompleted(next)
+            } else {
+                processNextTask()
+            }
+            return
+        }
+
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km?.isDeviceLocked == true) {
+            pauseForUnlock(next)
+            return
+        }
+
+        runThreeLayerAttempt(next)
+    }
+
+    private fun pauseForUnlock(currentTask: TaskType) {
+        if (isTaskGuardEnabled(currentTask) && !pendingTasksAwaitingUnlock.contains(currentTask)) {
+            pendingTasksAwaitingUnlock.add(currentTask)
+        }
+        while (taskQueue.isNotEmpty()) {
+            val queued = taskQueue.removeFirst()
+            if (isTaskGuardEnabled(queued) && !pendingTasksAwaitingUnlock.contains(queued)) {
+                pendingTasksAwaitingUnlock.add(queued)
+            }
+        }
+        shouldRelockAfterBatch = false
+        releaseWakeLock()
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        isAgentRunning.set(false)
     }
 
     private fun finishBatchAndRelockIfNeeded() {
-        isExecutingTask = false
         performGlobalAction(GLOBAL_ACTION_BACK)
         val relock = shouldRelockAfterBatch
         shouldRelockAfterBatch = false
+        isAgentRunning.set(false)
         if (relock) {
             handler.postDelayed({
-                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                val km = getSystemService(KeyguardManager::class.java)
+                if (km?.isKeyguardLocked == true) {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                }
                 releaseWakeLock()
             }, RELOCK_DELAY_MS)
         } else {
@@ -431,7 +691,10 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     }
 
     // -------------------------------------------------------------------------
-    // Relentless Fast-Retry Loop + AI Auto-Heal
+    // 3-Layer Execution Pipeline:
+    //   Layer 1: Local Fast-Path (PrefsManager saved (x, y))
+    //   Layer 2: Offline Accessibility Tree Fallback + needsAiRecalibration=true
+    //   Layer 3 / Online Agent: Multi-step Gemini Vision Agent Loop (max 8 steps)
     // -------------------------------------------------------------------------
 
     private fun isTargetAchieved(task: TaskType): Boolean = when (task) {
@@ -443,69 +706,55 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             !SystemStateUtils.isAirplaneModeOn(this)
     }
 
-    private fun runTaskAttempt(task: TaskType, consecutiveFailures: Int) {
-        if (!PrefsManager(this).isMasterEnabled() || !PermissionUtils.allPermissionsGranted(this)) {
-            taskQueue.clear()
-            finishBatchAndRelockIfNeeded()
+    private fun runThreeLayerAttempt(task: TaskType) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
             return
         }
-
         if (isTargetAchieved(task)) {
             onTaskCompleted(task)
             return
         }
-
-        // Trigger AI Auto-Heal after 3 consecutive failed clicks
-        if (consecutiveFailures >= AUTO_HEAL_FAILURE_THRESHOLD) {
-            performAutoHealAndRetry(task)
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km?.isDeviceLocked == true) {
+            pauseForUnlock(task)
             return
         }
 
+        val savedCoord = PrefsManager(this).getTileCoordinate(task.toTileTarget())
         openQuickSettingsForExecution {
-            if (!PrefsManager(this).isMasterEnabled() || isTargetAchieved(task)) {
-                if (isTargetAchieved(task)) onTaskCompleted(task) else finishBatchAndRelockIfNeeded()
+            if (!isGuardAndTaskAllowed(task)) {
+                processNextTask()
+                return@openQuickSettingsForExecution
+            }
+            if (isTargetAchieved(task)) {
+                onTaskCompleted(task)
                 return@openQuickSettingsForExecution
             }
 
-            val savedCoord = PrefsManager(this).getTileCoordinate(task.toTileTarget())
             if (savedCoord != null) {
-                executeCoordinateClick(task, savedCoord, consecutiveFailures)
+                executeLayer1FastPath(task, savedCoord)
             } else {
-                // No calibrated coordinates yet: try node lookup first, else AI auto-heal
-                val nodeMatch = findNodeForTask(task)
-                if (nodeMatch != null) {
-                    val center = centerOfNode(nodeMatch.node)
-                    if (center != null) {
-                        PrefsManager(this).saveTileCoordinate(task.toTileTarget(), center)
-                    }
-                    executeNodeOrCoordClick(task, nodeMatch, center, consecutiveFailures)
-                } else {
-                    performAutoHealOnOpenShade(task, page = 0)
-                }
+                routeAfterLayer1Miss(task)
             }
         }
     }
 
-    private fun executeCoordinateClick(
-        task: TaskType,
-        coord: TileCoordinate,
-        consecutiveFailures: Int
-    ) {
+    private fun executeLayer1FastPath(task: TaskType, coord: TileCoordinate) {
         if (coord.page > 0) {
             performPageSwipes(coord.page) {
-                tapAndVerify(task, coord, consecutiveFailures)
+                tapLayer1AndVerify(task, coord)
             }
         } else {
-            tapAndVerify(task, coord, consecutiveFailures)
+            tapLayer1AndVerify(task, coord)
         }
     }
 
-    private fun tapAndVerify(
-        task: TaskType,
-        coord: TileCoordinate,
-        consecutiveFailures: Int
-    ) {
-        // Critical safety re-check right before dispatching tap
+    private fun tapLayer1AndVerify(task: TaskType, coord: TileCoordinate) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
         if (isTargetAchieved(task)) {
             onTaskCompleted(task)
             return
@@ -515,89 +764,394 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             handler.postDelayed({
                 if (task == TaskType.RESTORE_MOBILE_DATA &&
                     !SystemStateUtils.isAirplaneModeOn(this) &&
-                    !SystemStateUtils.isMobileDataEnabled(this)
+                    !SystemStateUtils.isMobileDataEnabled(this) &&
+                    tryHandleInternetPanelIfOpen()
                 ) {
-                    // Check if Android 12+ Internet bottom sheet opened
-                    if (tryHandleInternetPanelIfOpen()) {
-                        handler.postDelayed({
-                            verifyAfterTap(task, consecutiveFailures)
-                        }, VERIFY_AFTER_CLICK_MS)
-                        return@postDelayed
-                    }
+                    handler.postDelayed({
+                        verifyLayer1Result(task)
+                    }, VERIFY_AFTER_CLICK_MS)
+                    return@postDelayed
                 }
-                verifyAfterTap(task, consecutiveFailures)
+                verifyLayer1Result(task)
             }, VERIFY_AFTER_CLICK_MS)
         }
     }
 
-    private fun executeNodeOrCoordClick(
-        task: TaskType,
-        match: MatchedTile,
-        center: TileCoordinate?,
-        consecutiveFailures: Int
-    ) {
+    private fun verifyLayer1Result(task: TaskType) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
         if (isTargetAchieved(task)) {
             onTaskCompleted(task)
             return
         }
 
-        val isInternetTile = task == TaskType.RESTORE_MOBILE_DATA &&
-            match.matchedKeyword == "internet" &&
-            !match.labelLower.contains("mobile data") &&
-            !match.labelLower.contains("cellular")
+        // Edge Case 3: Hotspot Wi-Fi conflict check before escalating
+        if (task == TaskType.RESTORE_HOTSPOT && tryResolveHotspotWifiConflict(task)) {
+            return
+        }
 
-        if (center != null) {
-            tapCoordinate(center.x, center.y) {
-                afterNodeTap(task, isInternetTile, consecutiveFailures)
-            }
+        routeAfterLayer1Miss(task)
+    }
+
+    private fun routeAfterLayer1Miss(task: TaskType) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
+        if (isTargetAchieved(task)) {
+            onTaskCompleted(task)
+            return
+        }
+
+        if (!SystemStateUtils.hasActiveInternet(this)) {
+            // Layer 2: Offline Accessibility Tree Fallback
+            executeLayer2OfflineFallback(task, page = 0)
         } else {
-            clickNodeOrParent(match.node)
-            afterNodeTap(task, isInternetTile, consecutiveFailures)
+            // Online: Multi-step Gemini Vision Autonomous Agent Loop
+            runVisionAgentStep(task, step = 1, currentPage = 0)
         }
     }
 
-    private fun afterNodeTap(
-        task: TaskType,
-        isInternetTile: Boolean,
-        consecutiveFailures: Int
-    ) {
-        handler.postDelayed({
-            if (isInternetTile && !SystemStateUtils.isMobileDataEnabled(this)) {
-                if (tryHandleInternetPanelIfOpen()) {
-                    handler.postDelayed({
-                        verifyAfterTap(task, consecutiveFailures)
-                    }, VERIFY_AFTER_CLICK_MS)
-                    return@postDelayed
+    // -------------------------------------------------------------------------
+    // Layer 2: Offline Accessibility Tree Fallback (Multi-Page QS)
+    // -------------------------------------------------------------------------
+
+    private fun executeLayer2OfflineFallback(task: TaskType, page: Int) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
+        if (isTargetAchieved(task)) {
+            onTaskCompleted(task)
+            return
+        }
+
+        PrefsManager(this).setNeedsAiRecalibration(true)
+
+        val match = findNodeForTask(task)
+        if (match != null) {
+            val center = centerOfNode(match.node, page)
+            if (center != null) {
+                PrefsManager(this).saveTileCoordinate(task.toTileTarget(), center)
+            }
+            val isInternetTile = task == TaskType.RESTORE_MOBILE_DATA &&
+                match.matchedKeyword == "internet" &&
+                !match.labelLower.contains("mobile data") &&
+                !match.labelLower.contains("cellular")
+
+            val afterTap: () -> Unit = {
+                handler.postDelayed({
+                    if (isInternetTile && !SystemStateUtils.isMobileDataEnabled(this)) {
+                        if (tryHandleInternetPanelIfOpen()) {
+                            handler.postDelayed({
+                                verifyLayer2Result(task)
+                            }, VERIFY_AFTER_CLICK_MS)
+                            return@postDelayed
+                        }
+                    }
+                    verifyLayer2Result(task)
+                }, VERIFY_AFTER_CLICK_MS)
+            }
+
+            if (center != null) {
+                tapCoordinate(center.x, center.y, afterTap)
+            } else {
+                clickNodeOrParent(match.node)
+                afterTap()
+            }
+            return
+        }
+
+        if (page < MAX_OFFLINE_QS_PAGES) {
+            swipeQuickSettingsNextPage {
+                handler.postDelayed({
+                    executeLayer2OfflineFallback(task, page + 1)
+                }, 550L)
+            }
+            return
+        }
+
+        scheduleRetry(task)
+    }
+
+    private fun verifyLayer2Result(task: TaskType) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
+        if (isTargetAchieved(task)) {
+            onTaskCompleted(task)
+            return
+        }
+        if (task == TaskType.RESTORE_HOTSPOT && tryResolveHotspotWifiConflict(task)) {
+            return
+        }
+        scheduleRetry(task)
+    }
+
+    // -------------------------------------------------------------------------
+    // Online Autonomous AI Vision Agent Loop (Max 8 Steps)
+    // -------------------------------------------------------------------------
+
+    private fun runVisionAgentStep(task: TaskType, step: Int, currentPage: Int) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
+        if (isTargetAchieved(task)) {
+            onTaskCompleted(task)
+            return
+        }
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km?.isDeviceLocked == true) {
+            pauseForUnlock(task)
+            return
+        }
+        if (step > MAX_AGENT_STEPS) {
+            scheduleRetry(task)
+            return
+        }
+
+        captureQuickSettingsBitmap { bitmap ->
+            if (bitmap == null) {
+                executeLayer2OfflineFallback(task, page = currentPage)
+                return@captureQuickSettingsBitmap
+            }
+
+            val (screenW, screenH) = getRealScreenSize()
+            aiExecutor.execute {
+                val action = try {
+                    GeminiVisionClient.nextAgentAction(
+                        screenshot = bitmap,
+                        screenWidth = screenW,
+                        screenHeight = screenH,
+                        goal = task.toAgentGoal(),
+                        manufacturer = Build.MANUFACTURER
+                    )
+                } finally {
+                    bitmap.recycle()
+                }
+
+                handler.post {
+                    handleAgentAction(task, action, step, currentPage)
                 }
             }
-            verifyAfterTap(task, consecutiveFailures)
-        }, VERIFY_AFTER_CLICK_MS)
+        }
     }
 
-    private fun verifyAfterTap(task: TaskType, consecutiveFailures: Int) {
+    private fun handleAgentAction(
+        task: TaskType,
+        action: AgentAction?,
+        step: Int,
+        currentPage: Int
+    ) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
         if (isTargetAchieved(task)) {
             onTaskCompleted(task)
             return
         }
+        if (action == null) {
+            executeLayer2OfflineFallback(task, page = currentPage)
+            return
+        }
 
-        // Not achieved yet -> collapse briefly if needed and retry rapidly every 1.5s
+        when (action.action) {
+            AgentActionType.WAIT_FOR_UNLOCK -> {
+                pauseForUnlock(task)
+            }
+
+            AgentActionType.DONE -> {
+                if (isTargetAchieved(task)) {
+                    onTaskCompleted(task)
+                } else if (task == TaskType.RESTORE_HOTSPOT && tryResolveHotspotWifiConflict(task)) {
+                    // Handled via Wi-Fi conflict recovery
+                } else {
+                    scheduleRetry(task)
+                }
+            }
+
+            AgentActionType.TAP -> {
+                val reasonLower = action.reason.lowercase()
+                val looksLikeTargetTileTap = !reasonLower.contains("edit") &&
+                    !reasonLower.contains("pencil") &&
+                    !reasonLower.contains("ok") &&
+                    !reasonLower.contains("confirm") &&
+                    !reasonLower.contains("wifi") &&
+                    !reasonLower.contains("wi-fi") &&
+                    !reasonLower.contains("done")
+
+                tapCoordinate(action.x1, action.y1) {
+                    handler.postDelayed({
+                        if (isTargetAchieved(task)) {
+                            if (looksLikeTargetTileTap && action.x1 > 0 && action.y1 > 0) {
+                                PrefsManager(this).saveTileCoordinate(
+                                    task.toTileTarget(),
+                                    TileCoordinate(action.x1, action.y1, currentPage)
+                                )
+                            }
+                            onTaskCompleted(task)
+                            return@postDelayed
+                        }
+
+                        if (task == TaskType.RESTORE_MOBILE_DATA &&
+                            !SystemStateUtils.isAirplaneModeOn(this) &&
+                            !SystemStateUtils.isMobileDataEnabled(this) &&
+                            tryHandleInternetPanelIfOpen()
+                        ) {
+                            handler.postDelayed({
+                                if (isTargetAchieved(task)) {
+                                    onTaskCompleted(task)
+                                } else {
+                                    runVisionAgentStep(task, step + 1, currentPage)
+                                }
+                            }, AGENT_STEP_SETTLE_MS)
+                            return@postDelayed
+                        }
+
+                        runVisionAgentStep(task, step + 1, currentPage)
+                    }, AGENT_STEP_SETTLE_MS)
+                }
+            }
+
+            AgentActionType.SWIPE -> {
+                val isHorizontalPageSwipe =
+                    kotlin.math.abs(action.x2 - action.x1) > kotlin.math.abs(action.y2 - action.y1)
+                val nextPage = if (isHorizontalPageSwipe && action.x2 < action.x1) {
+                    (currentPage + 1).coerceAtMost(3)
+                } else if (isHorizontalPageSwipe && action.x2 > action.x1) {
+                    (currentPage - 1).coerceAtLeast(0)
+                } else {
+                    currentPage
+                }
+
+                performSwipe(action.x1, action.y1, action.x2, action.y2, SWIPE_DURATION_MS) {
+                    handler.postDelayed({
+                        runVisionAgentStep(task, step + 1, nextPage)
+                    }, AGENT_STEP_SETTLE_MS)
+                }
+            }
+
+            AgentActionType.DRAG -> {
+                PrefsManager(this).setNeedsAiRecalibration(true)
+                performSwipe(action.x1, action.y1, action.x2, action.y2, DRAG_DURATION_MS) {
+                    handler.postDelayed({
+                        runVisionAgentStep(task, step + 1, currentPage)
+                    }, AGENT_STEP_SETTLE_MS)
+                }
+            }
+        }
+    }
+
+    // Edge Case 3: Hotspot Wi-Fi Conflict Recovery
+    private fun tryResolveHotspotWifiConflict(task: TaskType): Boolean {
+        if (task != TaskType.RESTORE_HOTSPOT || SystemStateUtils.isAirplaneModeOn(this)) {
+            return false
+        }
+
+        // First check if a confirmation popup ("OK", "Turn on", "Turn off Wi-Fi", etc.) is on screen
+        val dialogConfirm = findMatchingNode(
+            preferredKeywords = HOTSPOT_CONFIRM_KEYWORDS,
+            excludedKeywords = emptyList(),
+            systemUiOnly = false
+        )
+        if (dialogConfirm != null) {
+            clickNodeOrParent(dialogConfirm.node)
+            handler.postDelayed({
+                if (isTargetAchieved(task)) {
+                    onTaskCompleted(task)
+                } else {
+                    scheduleRetry(task)
+                }
+            }, VERIFY_AFTER_CLICK_MS)
+            return true
+        }
+
+        if (!SystemStateUtils.isWifiEnabled(this)) {
+            return false
+        }
+
+        val wifiNode = findMatchingNode(
+            preferredKeywords = WIFI_KEYWORDS,
+            excludedKeywords = WIFI_EXCLUDED_KEYWORDS,
+            systemUiOnly = true
+        ) ?: return false
+
+        val wifiCenter = centerOfNode(wifiNode.node)
+        val afterWifiOff: () -> Unit = {
+            handler.postDelayed({
+                val hotspotCoord = PrefsManager(this).getTileCoordinate(TileTarget.HOTSPOT)
+                val hotspotNode = findNodeForTask(TaskType.RESTORE_HOTSPOT)
+                when {
+                    hotspotNode != null -> {
+                        val center = centerOfNode(hotspotNode.node)
+                        if (center != null) {
+                            tapCoordinate(center.x, center.y) {
+                                handler.postDelayed({
+                                    if (isTargetAchieved(task)) onTaskCompleted(task) else scheduleRetry(task)
+                                }, VERIFY_AFTER_CLICK_MS)
+                            }
+                        } else {
+                            clickNodeOrParent(hotspotNode.node)
+                            handler.postDelayed({
+                                if (isTargetAchieved(task)) onTaskCompleted(task) else scheduleRetry(task)
+                            }, VERIFY_AFTER_CLICK_MS)
+                        }
+                    }
+                    hotspotCoord != null -> {
+                        tapCoordinate(hotspotCoord.x, hotspotCoord.y) {
+                            handler.postDelayed({
+                                if (isTargetAchieved(task)) onTaskCompleted(task) else scheduleRetry(task)
+                            }, VERIFY_AFTER_CLICK_MS)
+                        }
+                    }
+                    else -> scheduleRetry(task)
+                }
+            }, WIFI_OFF_SETTLE_MS)
+        }
+
+        if (wifiCenter != null) {
+            tapCoordinate(wifiCenter.x, wifiCenter.y, afterWifiOff)
+        } else {
+            clickNodeOrParent(wifiNode.node)
+            afterWifiOff()
+        }
+        return true
+    }
+
+    private fun scheduleRetry(task: TaskType) {
         performGlobalAction(GLOBAL_ACTION_BACK)
         handler.postDelayed({
-            runTaskAttempt(task, consecutiveFailures + 1)
+            if (!isGuardAndTaskAllowed(task)) {
+                processNextTask()
+                return@postDelayed
+            }
+            if (isTargetAchieved(task)) {
+                onTaskCompleted(task)
+                return@postDelayed
+            }
+            runThreeLayerAttempt(task)
         }, RETRY_INTERVAL_MS)
     }
 
     private fun onTaskCompleted(task: TaskType) {
         if (task == TaskType.TURN_OFF_AIRPLANE_MODE && !SystemStateUtils.isAirplaneModeOn(this)) {
-            // Wait ~2.5s for cellular radio initialization, then verify Mobile Data & Hotspot
+            // Wait ~2.5s for cellular radio init, then restore only enabled guards
             handler.postDelayed({
-                if (PrefsManager(this).isMasterEnabled() && PermissionUtils.allPermissionsGranted(this)) {
-                    if (!SystemStateUtils.isMobileDataEnabled(this) &&
+                val prefs = PrefsManager(this)
+                if (prefs.isMasterEnabled() && PermissionUtils.allPermissionsGranted(this)) {
+                    if (prefs.isMobileDataGuardEnabled() &&
+                        !SystemStateUtils.isMobileDataEnabled(this) &&
                         !taskQueue.contains(TaskType.RESTORE_MOBILE_DATA)
                     ) {
                         taskQueue.addLast(TaskType.RESTORE_MOBILE_DATA)
                     }
-                    if (!SystemStateUtils.isHotspotEnabled(this) &&
+                    if (prefs.isHotspotGuardEnabled() &&
+                        !SystemStateUtils.isHotspotEnabled(this) &&
                         !taskQueue.contains(TaskType.RESTORE_HOTSPOT)
                     ) {
                         taskQueue.addLast(TaskType.RESTORE_HOTSPOT)
@@ -614,71 +1168,6 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     }
 
     // -------------------------------------------------------------------------
-    // AI Auto-Heal Re-Mapping
-    // -------------------------------------------------------------------------
-
-    private fun performAutoHealAndRetry(task: TaskType) {
-        openQuickSettingsForExecution {
-            performAutoHealOnOpenShade(task, page = 0)
-        }
-    }
-
-    private fun performAutoHealOnOpenShade(task: TaskType, page: Int) {
-        val nodeFallback = scanAllTileBounds(page)
-        captureQuickSettingsBitmap { bitmap ->
-            if (bitmap == null) {
-                val saved = saveMappingWithFallback(null, nodeFallback)
-                val coord = PrefsManager(this).getTileCoordinate(task.toTileTarget())
-                if (saved && coord != null) {
-                    tapAndVerify(task, coord, consecutiveFailures = 0)
-                } else if (page == 0 && swipeQuickSettingsNextPage()) {
-                    handler.postDelayed({
-                        performAutoHealOnOpenShade(task, page = 1)
-                    }, 550L)
-                } else {
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                    handler.postDelayed({
-                        runTaskAttempt(task, consecutiveFailures = 0)
-                    }, RETRY_INTERVAL_MS)
-                }
-                return@captureQuickSettingsBitmap
-            }
-
-            val (screenW, screenH) = getRealScreenSize()
-            aiExecutor.execute {
-                val aiResult = try {
-                    GeminiVisionMapper.mapQuickSettingsTiles(
-                        screenshot = bitmap,
-                        screenWidth = screenW,
-                        screenHeight = screenH,
-                        pageIndex = page
-                    )
-                } finally {
-                    bitmap.recycle()
-                }
-
-                saveMappingWithFallback(aiResult, nodeFallback)
-
-                handler.post {
-                    val coord = PrefsManager(this).getTileCoordinate(task.toTileTarget())
-                    if (coord != null && coord.page == page) {
-                        tapAndVerify(task, coord, consecutiveFailures = 0)
-                    } else if (page == 0 && swipeQuickSettingsNextPage()) {
-                        handler.postDelayed({
-                            performAutoHealOnOpenShade(task, page = 1)
-                        }, 550L)
-                    } else {
-                        performGlobalAction(GLOBAL_ACTION_BACK)
-                        handler.postDelayed({
-                            runTaskAttempt(task, consecutiveFailures = 0)
-                        }, RETRY_INTERVAL_MS)
-                    }
-                }
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
     // Quick Settings Shade & Gesture Helpers
     // -------------------------------------------------------------------------
 
@@ -688,11 +1177,11 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             if (hasSystemUiWindow()) {
                 onOpened()
             } else {
-                // Fallback top-edge swipe down for lock-screen / OEM shades
-                swipeOpenQuickSettings()
-                handler.postDelayed({
-                    onOpened()
-                }, 550L)
+                swipeOpenQuickSettings {
+                    handler.postDelayed({
+                        onOpened()
+                    }, 450L)
+                }
             }
         }, QS_OPEN_SETTLE_MS)
     }
@@ -713,6 +1202,47 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         }
         val activePkg = rootInActiveWindow?.packageName?.toString()?.lowercase().orEmpty()
         return activePkg.contains("systemui")
+    }
+
+    private fun hasQsEditModeInSystemUi(): Boolean {
+        val roots = collectCandidateRoots(systemUiOnly = true)
+        for (root in roots) {
+            if (containsAnyKeyword(root, QS_EDIT_KEYWORDS, maxDepth = 5)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun hasQuickSettingsTilesVisible(): Boolean {
+        val roots = collectCandidateRoots(systemUiOnly = true)
+        for (root in roots) {
+            if (containsAnyKeyword(root, QS_SHADE_KEYWORDS, maxDepth = 5)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun containsAnyKeyword(
+        node: AccessibilityNodeInfo?,
+        keywords: List<String>,
+        maxDepth: Int,
+        depth: Int = 0
+    ): Boolean {
+        if (node == null || depth > maxDepth) return false
+        val text = node.text?.toString()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+        val combined = "$text $desc"
+        if (keywords.any { combined.contains(it) }) return true
+
+        val count = node.childCount.coerceAtMost(18)
+        for (i in 0 until count) {
+            if (containsAnyKeyword(node.getChild(i), keywords, maxDepth, depth + 1)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun tapCoordinate(x: Int, y: Int, onDone: () -> Unit) {
@@ -746,30 +1276,65 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         }
     }
 
-    private fun swipeOpenQuickSettings(): Boolean {
+    private fun performSwipe(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        durationMs: Long,
+        onDone: () -> Unit
+    ) {
         val (w, h) = getRealScreenSize()
-        if (w <= 0 || h <= 0) return false
+        val maxX = (w - 1).coerceAtLeast(1)
+        val maxY = (h - 1).coerceAtLeast(1)
+
+        val sx = x1.coerceIn(1, maxX).toFloat()
+        val sy = y1.coerceIn(1, maxY).toFloat()
+        val ex = x2.coerceIn(1, maxX).toFloat()
+        val ey = y2.coerceIn(1, maxY).toFloat()
+
         val path = Path().apply {
-            moveTo(w * 0.5f, h * 0.02f)
-            lineTo(w * 0.5f, h * 0.45f)
+            moveTo(sx, sy)
+            lineTo(ex, ey)
         }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
-            .build()
-        return dispatchGesture(gesture, null, null)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(120L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+
+        val dispatched = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    onDone()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onDone()
+                }
+            },
+            handler
+        )
+
+        if (!dispatched) {
+            onDone()
+        }
     }
 
-    private fun swipeQuickSettingsNextPage(): Boolean {
+    private fun swipeOpenQuickSettings(onDone: () -> Unit) {
         val (w, h) = getRealScreenSize()
-        if (w <= 0 || h <= 0) return false
-        val path = Path().apply {
-            moveTo(w * 0.85f, h * 0.30f)
-            lineTo(w * 0.15f, h * 0.30f)
+        if (w <= 0 || h <= 0) {
+            onDone()
+            return
         }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
-            .build()
-        return dispatchGesture(gesture, null, null)
+        performSwipe((w * 0.5f).toInt(), (h * 0.02f).toInt(), (w * 0.5f).toInt(), (h * 0.45f).toInt(), 260L, onDone)
+    }
+
+    private fun swipeQuickSettingsNextPage(onDone: () -> Unit) {
+        val (w, h) = getRealScreenSize()
+        if (w <= 0 || h <= 0) {
+            onDone()
+            return
+        }
+        performSwipe((w * 0.85f).toInt(), (h * 0.30f).toInt(), (w * 0.15f).toInt(), (h * 0.30f).toInt(), 260L, onDone)
     }
 
     private fun performPageSwipes(pages: Int, onDone: () -> Unit) {
@@ -777,10 +1342,11 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             onDone()
             return
         }
-        swipeQuickSettingsNextPage()
-        handler.postDelayed({
-            performPageSwipes(pages - 1, onDone)
-        }, 500L)
+        swipeQuickSettingsNextPage {
+            handler.postDelayed({
+                performPageSwipes(pages - 1, onDone)
+            }, 350L)
+        }
     }
 
     private fun getRealScreenSize(): Pair<Int, Int> {
@@ -954,15 +1520,39 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             private set
 
         private const val MAX_PARENT_TRAVERSAL = 6
+        private const val MAX_AGENT_STEPS = 8
+        private const val MAX_OFFLINE_QS_PAGES = 2
         private const val CALIBRATE_OPEN_DELAY_MS = 600L
         private const val QS_OPEN_SETTLE_MS = 600L
         private const val WAKE_SETTLE_DELAY_MS = 450L
         private const val VERIFY_AFTER_CLICK_MS = 800L
+        private const val AGENT_STEP_SETTLE_MS = 900L
+        private const val SWIPE_DURATION_MS = 280L
+        private const val DRAG_DURATION_MS = 600L
+        private const val WIFI_OFF_SETTLE_MS = 600L
         private const val RETRY_INTERVAL_MS = 1_500L
         private const val RADIO_INIT_DELAY_MS = 2_500L
+        private const val WATCHER_SYNC_DELAY_MS = 2_500L
+        private const val NETWORK_RESTORE_SYNC_DELAY_MS = 2_000L
         private const val RELOCK_DELAY_MS = 350L
-        private const val WAKE_LOCK_TIMEOUT_MS = 35_000L
-        private const val AUTO_HEAL_FAILURE_THRESHOLD = 3
+        private const val WAKE_LOCK_TIMEOUT_MS = 45_000L
+
+        private val QS_EDIT_KEYWORDS = listOf(
+            "edit",
+            "rearrange",
+            "hold and drag",
+            "drag to add",
+            "available tiles",
+            "pencil"
+        )
+
+        private val QS_SHADE_KEYWORDS = listOf(
+            "quick settings",
+            "hotspot",
+            "mobile data",
+            "internet",
+            "airplane"
+        )
 
         private val HOTSPOT_KEYWORDS = listOf(
             "personal hotspot",
@@ -977,6 +1567,24 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             "usb tethering",
             "bluetooth tethering",
             "ethernet tethering"
+        )
+        private val HOTSPOT_CONFIRM_KEYWORDS = listOf(
+            "turn on",
+            "turn off wi-fi",
+            "continue",
+            "ok"
+        )
+
+        private val WIFI_KEYWORDS = listOf(
+            "wi-fi",
+            "wifi",
+            "wlan"
+        )
+        private val WIFI_EXCLUDED_KEYWORDS = listOf(
+            "hotspot",
+            "tethering",
+            "calling",
+            "scan"
         )
 
         private val MOBILE_DATA_KEYWORDS = listOf(

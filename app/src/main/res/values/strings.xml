@@ -26,4 +26,5 @@
     <string name="cd_permission_pending">Grant permission</string>
     <string name="cd_decrease_delay">Decrease delay</string>
     <string name="cd_increase_delay">Increase delay</string>
+    <string name="cd_toggle_guard">Toggle guard</string>
 </resources>

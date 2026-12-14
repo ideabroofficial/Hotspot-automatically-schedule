@@ -3,6 +3,8 @@ package com.example.util
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.provider.Settings
 
@@ -14,6 +16,28 @@ object SystemStateUtils {
     const val WIFI_AP_STATE_DISABLED = 11
     const val WIFI_AP_STATE_ENABLING = 12
     const val WIFI_AP_STATE_ENABLED = 13
+
+    fun hasActiveInternet(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isWifiEnabled(context: Context): Boolean {
+        return try {
+            val wifiManager =
+                context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifiManager?.isWifiEnabled == true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun isAirplaneModeOn(context: Context): Boolean {
         return try {
@@ -43,7 +67,6 @@ object SystemStateUtils {
                 return sim1 != 0
             }
         } catch (_: Exception) {
-            // Fall through
         }
         return true
     }
@@ -60,7 +83,6 @@ object SystemStateUtils {
                     return state == WIFI_AP_STATE_ENABLED || state == WIFI_AP_STATE_ENABLING
                 }
             } catch (_: Exception) {
-                // Try isWifiApEnabled fallback
             }
             try {
                 val enabledMethod = wifiManager.javaClass.getDeclaredMethod("isWifiApEnabled")
@@ -70,7 +92,6 @@ object SystemStateUtils {
                     return enabled
                 }
             } catch (_: Exception) {
-                // Fall back to sticky broadcast
             }
         }
 

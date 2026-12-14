@@ -69,6 +69,10 @@ class StateMonitorReceiver : BroadcastReceiver() {
                 acquireBriefWakeLock(appContext)
                 AutomationScheduler.onAirplaneAlarmFired(appContext)
             }
+
+            Intent.ACTION_USER_PRESENT -> {
+                AutomationScheduler.onUserPresent(appContext)
+            }
         }
     }
 
@@ -90,6 +94,7 @@ interface AutomationActions {
     fun restoreHotspot()
     fun restoreMobileData()
     fun turnOffAirplaneMode()
+    fun onUserUnlocked()
 }
 
 object AutomationScheduler {
@@ -162,6 +167,39 @@ object AutomationScheduler {
         evaluateAllStates(appContext)
     }
 
+    fun onFeatureGuardToggled(context: Context, target: TileTarget, enabled: Boolean) {
+        val appContext = context.applicationContext
+        when (target) {
+            TileTarget.HOTSPOT -> {
+                if (!enabled || !isGuardActive(appContext) || isAirplaneOn(appContext)) {
+                    cancelHotspotTimer(appContext)
+                } else {
+                    evaluateHotspotState(appContext)
+                }
+            }
+            TileTarget.MOBILE_DATA -> {
+                if (!enabled || !isGuardActive(appContext) || isAirplaneOn(appContext)) {
+                    cancelMobileDataTimer(appContext)
+                } else {
+                    evaluateMobileDataState(appContext)
+                }
+            }
+            TileTarget.AIRPLANE_MODE -> {
+                PrefsManager(appContext).setWasAirplaneModeOn(isAirplaneOn(appContext))
+                if (!enabled || !isGuardActive(appContext)) {
+                    cancelAirplaneTimer(appContext)
+                }
+            }
+        }
+    }
+
+    fun onUserPresent(context: Context) {
+        val appContext = context.applicationContext
+        if (isGuardActive(appContext)) {
+            actions()?.onUserUnlocked()
+        }
+    }
+
     fun evaluateAllStates(context: Context) {
         val appContext = context.applicationContext
         if (!isGuardActive(appContext)) {
@@ -191,7 +229,8 @@ object AutomationScheduler {
 
     fun onHotspotStateChanged(context: Context, isEnabled: Boolean) {
         val appContext = context.applicationContext
-        if (!isGuardActive(appContext) || isAirplaneOn(appContext)) {
+        val prefs = PrefsManager(appContext)
+        if (!isGuardActive(appContext) || !prefs.isHotspotGuardEnabled() || isAirplaneOn(appContext)) {
             cancelHotspotTimer(appContext)
             return
         }
@@ -205,7 +244,7 @@ object AutomationScheduler {
             return
         }
 
-        val delayMs = PrefsManager(appContext).getHotspotDelayMillis()
+        val delayMs = prefs.getHotspotDelayMillis()
         scheduleExactAlarm(
             context = appContext,
             action = ACTION_ALARM_HOTSPOT,
@@ -217,7 +256,8 @@ object AutomationScheduler {
 
     fun onMobileDataStateChanged(context: Context, isEnabled: Boolean) {
         val appContext = context.applicationContext
-        if (!isGuardActive(appContext) || isAirplaneOn(appContext)) {
+        val prefs = PrefsManager(appContext)
+        if (!isGuardActive(appContext) || !prefs.isMobileDataGuardEnabled() || isAirplaneOn(appContext)) {
             cancelMobileDataTimer(appContext)
             return
         }
@@ -231,7 +271,7 @@ object AutomationScheduler {
             return
         }
 
-        val delayMs = PrefsManager(appContext).getMobileDataDelayMillis()
+        val delayMs = prefs.getMobileDataDelayMillis()
         scheduleExactAlarm(
             context = appContext,
             action = ACTION_ALARM_MOBILE_DATA,
@@ -256,7 +296,7 @@ object AutomationScheduler {
         cancelHotspotTimer(appContext)
         cancelMobileDataTimer(appContext)
 
-        if (!isGuardActive(appContext)) {
+        if (!isGuardActive(appContext) || !prefs.isAirplaneGuardEnabled()) {
             cancelAirplaneTimer(appContext)
             return
         }
@@ -279,24 +319,38 @@ object AutomationScheduler {
 
     fun onHotspotAlarmFired(context: Context) {
         val appContext = context.applicationContext
-        PrefsManager(appContext).setPendingAlarmTriggerAt(TileTarget.HOTSPOT, 0L)
-        if (isGuardActive(appContext) && !isAirplaneOn(appContext) && !isHotspotOn(appContext)) {
+        val prefs = PrefsManager(appContext)
+        prefs.setPendingAlarmTriggerAt(TileTarget.HOTSPOT, 0L)
+        if (isGuardActive(appContext) &&
+            prefs.isHotspotGuardEnabled() &&
+            !isAirplaneOn(appContext) &&
+            !isHotspotOn(appContext)
+        ) {
             actions()?.restoreHotspot()
         }
     }
 
     fun onMobileDataAlarmFired(context: Context) {
         val appContext = context.applicationContext
-        PrefsManager(appContext).setPendingAlarmTriggerAt(TileTarget.MOBILE_DATA, 0L)
-        if (isGuardActive(appContext) && !isAirplaneOn(appContext) && !isMobileDataOn(appContext)) {
+        val prefs = PrefsManager(appContext)
+        prefs.setPendingAlarmTriggerAt(TileTarget.MOBILE_DATA, 0L)
+        if (isGuardActive(appContext) &&
+            prefs.isMobileDataGuardEnabled() &&
+            !isAirplaneOn(appContext) &&
+            !isMobileDataOn(appContext)
+        ) {
             actions()?.restoreMobileData()
         }
     }
 
     fun onAirplaneAlarmFired(context: Context) {
         val appContext = context.applicationContext
-        PrefsManager(appContext).setPendingAlarmTriggerAt(TileTarget.AIRPLANE_MODE, 0L)
-        if (isGuardActive(appContext) && isAirplaneOn(appContext)) {
+        val prefs = PrefsManager(appContext)
+        prefs.setPendingAlarmTriggerAt(TileTarget.AIRPLANE_MODE, 0L)
+        if (isGuardActive(appContext) &&
+            prefs.isAirplaneGuardEnabled() &&
+            isAirplaneOn(appContext)
+        ) {
             actions()?.turnOffAirplaneMode()
         }
     }

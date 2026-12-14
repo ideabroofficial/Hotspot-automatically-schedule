@@ -47,10 +47,13 @@ class MainActivity : ComponentActivity() {
                     },
                     onStepHotspot = viewModel::stepHotspotDelay,
                     onSetHotspot = viewModel::setHotspotDelay,
+                    onHotspotGuardToggleChanged = viewModel::onHotspotGuardToggleChanged,
                     onStepMobileData = viewModel::stepMobileDataDelay,
                     onSetMobileData = viewModel::setMobileDataDelay,
+                    onMobileDataGuardToggleChanged = viewModel::onMobileDataGuardToggleChanged,
                     onStepAirplane = viewModel::stepAirplaneDelay,
                     onSetAirplane = viewModel::setAirplaneDelay,
+                    onAirplaneGuardToggleChanged = viewModel::onAirplaneGuardToggleChanged,
                     onCalibrateTiles = viewModel::onCalibrateTilesClicked,
                     onMasterToggleChanged = viewModel::onMasterToggleChanged
                 )

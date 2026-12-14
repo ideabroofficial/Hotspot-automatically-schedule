@@ -23,6 +23,24 @@ class PrefsManager(context: Context) {
         prefs.edit().putBoolean(KEY_MASTER_ENABLED, enabled).apply()
     }
 
+    fun isHotspotGuardEnabled(): Boolean = prefs.getBoolean(KEY_HOTSPOT_GUARD_ENABLED, true)
+
+    fun setHotspotGuardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HOTSPOT_GUARD_ENABLED, enabled).apply()
+    }
+
+    fun isMobileDataGuardEnabled(): Boolean = prefs.getBoolean(KEY_MOBILE_DATA_GUARD_ENABLED, true)
+
+    fun setMobileDataGuardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MOBILE_DATA_GUARD_ENABLED, enabled).apply()
+    }
+
+    fun isAirplaneGuardEnabled(): Boolean = prefs.getBoolean(KEY_AIRPLANE_GUARD_ENABLED, true)
+
+    fun setAirplaneGuardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AIRPLANE_GUARD_ENABLED, enabled).apply()
+    }
+
     fun getHotspotDelayMinutes(): Float =
         prefs.getFloat(KEY_HOTSPOT_DELAY_MINUTES, DEFAULT_HOTSPOT_DELAY_MIN)
             .coerceIn(MIN_DELAY_MINUTES, MAX_DELAY_MINUTES)
@@ -63,6 +81,12 @@ class PrefsManager(context: Context) {
 
     fun setWasAirplaneModeOn(isOn: Boolean) {
         prefs.edit().putBoolean(KEY_LAST_AIRPLANE_ON, isOn).apply()
+    }
+
+    fun needsAiRecalibration(): Boolean = prefs.getBoolean(KEY_NEEDS_AI_RECALIBRATION, false)
+
+    fun setNeedsAiRecalibration(needs: Boolean) {
+        prefs.edit().putBoolean(KEY_NEEDS_AI_RECALIBRATION, needs).apply()
     }
 
     fun saveTileMapping(result: TileMappingResult) {
@@ -151,10 +175,14 @@ class PrefsManager(context: Context) {
     companion object {
         const val PREFS_NAME = "connectivity_guard_prefs"
         const val KEY_MASTER_ENABLED = "master_enabled"
+        const val KEY_HOTSPOT_GUARD_ENABLED = "hotspot_guard_enabled"
+        const val KEY_MOBILE_DATA_GUARD_ENABLED = "mobile_data_guard_enabled"
+        const val KEY_AIRPLANE_GUARD_ENABLED = "airplane_guard_enabled"
         const val KEY_HOTSPOT_DELAY_MINUTES = "hotspot_delay_minutes"
         const val KEY_MOBILE_DATA_DELAY_MINUTES = "mobile_data_delay_minutes"
         const val KEY_AIRPLANE_DELAY_MINUTES = "airplane_delay_minutes"
         const val KEY_LAST_AIRPLANE_ON = "last_airplane_on"
+        const val KEY_NEEDS_AI_RECALIBRATION = "needs_ai_recalibration"
         const val KEY_CALIBRATED_AT = "calibrated_at"
 
         const val DEFAULT_HOTSPOT_DELAY_MIN = 1.0f

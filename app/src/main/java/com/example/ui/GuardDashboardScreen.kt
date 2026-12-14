@@ -28,13 +28,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AccessibilityNew
@@ -106,10 +105,13 @@ fun GuardDashboardScreen(
     onOpenExactAlarmSettings: () -> Unit,
     onStepHotspot: (Int) -> Unit,
     onSetHotspot: (Float) -> Unit,
+    onHotspotGuardToggleChanged: (Boolean) -> Unit,
     onStepMobileData: (Int) -> Unit,
     onSetMobileData: (Float) -> Unit,
+    onMobileDataGuardToggleChanged: (Boolean) -> Unit,
     onStepAirplane: (Int) -> Unit,
     onSetAirplane: (Float) -> Unit,
+    onAirplaneGuardToggleChanged: (Boolean) -> Unit,
     onCalibrateTiles: () -> Unit,
     onMasterToggleChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -144,49 +146,63 @@ fun GuardDashboardScreen(
                 .widthIn(max = 560.dp)
                 .padding(horizontal = 20.dp, vertical = 16.dp)
         ) {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                TopStatusHeader(isConnected = uiState.isConnected)
+                item {
+                    TopStatusHeader(isConnected = uiState.isConnected)
+                }
 
-                PermissionsCard(
-                    accessibilityGranted = uiState.permissions.accessibilityEnabled,
-                    batteryGranted = uiState.permissions.batteryUnrestricted,
-                    writeSettingsGranted = uiState.permissions.writeSettingsGranted,
-                    exactAlarmsGranted = uiState.permissions.exactAlarmsGranted,
-                    highlightMissing = uiState.highlightMissingPermissions,
-                    onAccessibilityClick = onOpenAccessibilitySettings,
-                    onBatteryClick = onRequestBatteryUnrestricted,
-                    onWriteSettingsClick = onOpenWriteSettings,
-                    onExactAlarmsClick = onOpenExactAlarmSettings
-                )
+                item {
+                    PermissionsCard(
+                        accessibilityGranted = uiState.permissions.accessibilityEnabled,
+                        batteryGranted = uiState.permissions.batteryUnrestricted,
+                        writeSettingsGranted = uiState.permissions.writeSettingsGranted,
+                        exactAlarmsGranted = uiState.permissions.exactAlarmsGranted,
+                        highlightMissing = uiState.highlightMissingPermissions,
+                        onAccessibilityClick = onOpenAccessibilitySettings,
+                        onBatteryClick = onRequestBatteryUnrestricted,
+                        onWriteSettingsClick = onOpenWriteSettings,
+                        onExactAlarmsClick = onOpenExactAlarmSettings
+                    )
+                }
 
-                TimersCard(
-                    hotspotDelay = uiState.hotspotDelayMinutes,
-                    mobileDataDelay = uiState.mobileDataDelayMinutes,
-                    airplaneDelay = uiState.airplaneDelayMinutes,
-                    onStepHotspot = onStepHotspot,
-                    onSetHotspot = onSetHotspot,
-                    onStepMobileData = onStepMobileData,
-                    onSetMobileData = onSetMobileData,
-                    onStepAirplane = onStepAirplane,
-                    onSetAirplane = onSetAirplane
-                )
+                item {
+                    TimersCard(
+                        hotspotDelay = uiState.hotspotDelayMinutes,
+                        mobileDataDelay = uiState.mobileDataDelayMinutes,
+                        airplaneDelay = uiState.airplaneDelayMinutes,
+                        hotspotGuardEnabled = uiState.hotspotGuardEnabled,
+                        mobileDataGuardEnabled = uiState.mobileDataGuardEnabled,
+                        airplaneGuardEnabled = uiState.airplaneGuardEnabled,
+                        onStepHotspot = onStepHotspot,
+                        onSetHotspot = onSetHotspot,
+                        onHotspotGuardToggleChanged = onHotspotGuardToggleChanged,
+                        onStepMobileData = onStepMobileData,
+                        onSetMobileData = onSetMobileData,
+                        onMobileDataGuardToggleChanged = onMobileDataGuardToggleChanged,
+                        onStepAirplane = onStepAirplane,
+                        onSetAirplane = onSetAirplane,
+                        onAirplaneGuardToggleChanged = onAirplaneGuardToggleChanged
+                    )
+                }
 
-                CalibrateTilesButton(
-                    isCalibrated = uiState.isCalibrated,
-                    isCalibrating = uiState.isCalibrating,
-                    onClick = {
-                        focusManager.clearFocus()
-                        onCalibrateTiles()
-                    }
-                )
+                item {
+                    CalibrateTilesButton(
+                        isCalibrated = uiState.isCalibrated,
+                        isCalibrating = uiState.isCalibrating,
+                        onClick = {
+                            focusManager.clearFocus()
+                            onCalibrateTiles()
+                        }
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             MasterActivationBar(
                 isActive = uiState.isMasterEnabled,
@@ -460,12 +476,18 @@ private fun TimersCard(
     hotspotDelay: Float,
     mobileDataDelay: Float,
     airplaneDelay: Float,
+    hotspotGuardEnabled: Boolean,
+    mobileDataGuardEnabled: Boolean,
+    airplaneGuardEnabled: Boolean,
     onStepHotspot: (Int) -> Unit,
     onSetHotspot: (Float) -> Unit,
+    onHotspotGuardToggleChanged: (Boolean) -> Unit,
     onStepMobileData: (Int) -> Unit,
     onSetMobileData: (Float) -> Unit,
+    onMobileDataGuardToggleChanged: (Boolean) -> Unit,
     onStepAirplane: (Int) -> Unit,
-    onSetAirplane: (Float) -> Unit
+    onSetAirplane: (Float) -> Unit,
+    onAirplaneGuardToggleChanged: (Boolean) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
@@ -486,7 +508,9 @@ private fun TimersCard(
                     icon = Icons.Rounded.WifiTethering,
                     label = stringResource(R.string.timer_hotspot),
                     delayMinutes = hotspotDelay,
+                    guardEnabled = hotspotGuardEnabled,
                     testTagPrefix = "hotspot",
+                    onGuardToggle = onHotspotGuardToggleChanged,
                     onStep = onStepHotspot,
                     onValueCommit = onSetHotspot
                 )
@@ -495,7 +519,9 @@ private fun TimersCard(
                     icon = Icons.Rounded.CellTower,
                     label = stringResource(R.string.timer_mobile_data),
                     delayMinutes = mobileDataDelay,
+                    guardEnabled = mobileDataGuardEnabled,
                     testTagPrefix = "mobile_data",
+                    onGuardToggle = onMobileDataGuardToggleChanged,
                     onStep = onStepMobileData,
                     onValueCommit = onSetMobileData
                 )
@@ -504,7 +530,9 @@ private fun TimersCard(
                     icon = Icons.Rounded.AirplanemodeActive,
                     label = stringResource(R.string.timer_airplane),
                     delayMinutes = airplaneDelay,
+                    guardEnabled = airplaneGuardEnabled,
                     testTagPrefix = "airplane",
+                    onGuardToggle = onAirplaneGuardToggleChanged,
                     onStep = onStepAirplane,
                     onValueCommit = onSetAirplane
                 )
@@ -518,7 +546,9 @@ private fun TimerRow(
     icon: ImageVector,
     label: String,
     delayMinutes: Float,
+    guardEnabled: Boolean,
     testTagPrefix: String,
+    onGuardToggle: (Boolean) -> Unit,
     onStep: (Int) -> Unit,
     onValueCommit: (Float) -> Unit
 ) {
@@ -532,137 +562,182 @@ private fun TimerRow(
     }
 
     val focusManager = LocalFocusManager.current
+    val iconTint by animateColorAsState(
+        targetValue = if (guardEnabled) GuardEmerald else GuardMuted,
+        animationSpec = spring(),
+        label = "timerIconTint"
+    )
+    val iconBg by animateColorAsState(
+        targetValue = if (guardEnabled) GuardEmeraldMuted else GuardSurfaceElevated,
+        animationSpec = spring(),
+        label = "timerIconBg"
+    )
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.weight(1f)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Box(
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(GuardSurfaceElevated),
-                contentAlignment = Alignment.Center
+                    .weight(1f)
+                    .alpha(if (guardEnabled) 1f else 0.55f)
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = GuardTextSecondary,
-                    modifier = Modifier.size(18.dp)
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(iconBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = GuardTextPrimary
                 )
             }
 
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyLarge,
-                color = GuardTextPrimary
+            Switch(
+                checked = guardEnabled,
+                onCheckedChange = {
+                    focusManager.clearFocus()
+                    onGuardToggle(it)
+                },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .semantics {
+                        stateDescription = if (guardEnabled) "On" else "Off"
+                    }
+                    .testTag("${testTagPrefix}_guard_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = GuardBackground,
+                    checkedTrackColor = GuardEmerald,
+                    checkedBorderColor = GuardEmerald,
+                    uncheckedThumbColor = GuardTextSecondary,
+                    uncheckedTrackColor = GuardBackground,
+                    uncheckedBorderColor = GuardBorder
+                )
             )
         }
 
-        Spacer(modifier = Modifier.width(8.dp))
-
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .background(GuardBackground)
-                .border(1.dp, GuardBorder, RoundedCornerShape(12.dp)),
+                .fillMaxWidth()
+                .alpha(if (guardEnabled) 1f else 0.45f),
+            horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clickable {
-                        focusManager.clearFocus()
-                        onStep(-1)
-                    }
-                    .testTag("${testTagPrefix}_decrease_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Remove,
-                    contentDescription = stringResource(R.string.cd_decrease_delay),
-                    tint = GuardTextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.widthIn(min = 64.dp)
-            ) {
-                BasicTextField(
-                    value = textValue,
-                    onValueChange = { raw ->
-                        val sanitized = raw.filter { it.isDigit() || it == '.' }
-                        if (sanitized.count { it == '.' } <= 1 && sanitized.length <= 5) {
-                            textValue = sanitized
-                            sanitized.toFloatOrNull()?.let { parsed ->
-                                if (parsed >= 0.1f) {
-                                    onValueCommit(parsed)
-                                }
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.labelLarge.copy(
-                        color = GuardTextPrimary,
-                        textAlign = TextAlign.End
-                    ),
-                    cursorBrush = SolidColor(GuardEmerald),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Decimal,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = { focusManager.clearFocus() }
-                    ),
-                    modifier = Modifier
-                        .width(38.dp)
-                        .testTag("${testTagPrefix}_delay_input")
-                        .onFocusChanged { focusState ->
-                            isFocused = focusState.isFocused
-                            if (!focusState.isFocused) {
-                                val parsed = textValue.toFloatOrNull()
-                                if (parsed != null) {
-                                    onValueCommit(parsed)
-                                }
-                                textValue = formatMinutes(delayMinutes)
-                            }
-                        }
-                )
-                Spacer(modifier = Modifier.width(3.dp))
-                Text(
-                    text = stringResource(R.string.unit_min),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = GuardMuted
-                )
-            }
-
-            Box(
                 modifier = Modifier
-                    .size(48.dp)
-                    .clickable {
-                        focusManager.clearFocus()
-                        onStep(1)
-                    }
-                    .testTag("${testTagPrefix}_increase_button"),
-                contentAlignment = Alignment.Center
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(GuardBackground)
+                    .border(1.dp, GuardBorder, RoundedCornerShape(12.dp)),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = stringResource(R.string.cd_increase_delay),
-                    tint = GuardTextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable {
+                            focusManager.clearFocus()
+                            onStep(-1)
+                        }
+                        .testTag("${testTagPrefix}_decrease_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Remove,
+                        contentDescription = stringResource(R.string.cd_decrease_delay),
+                        tint = GuardTextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.widthIn(min = 64.dp)
+                ) {
+                    BasicTextField(
+                        value = textValue,
+                        onValueChange = { raw ->
+                            val sanitized = raw.filter { it.isDigit() || it == '.' }
+                            if (sanitized.count { it == '.' } <= 1 && sanitized.length <= 5) {
+                                textValue = sanitized
+                                sanitized.toFloatOrNull()?.let { parsed ->
+                                    if (parsed >= 0.1f) {
+                                        onValueCommit(parsed)
+                                    }
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelLarge.copy(
+                            color = GuardTextPrimary,
+                            textAlign = TextAlign.End
+                        ),
+                        cursorBrush = SolidColor(GuardEmerald),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Decimal,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = { focusManager.clearFocus() }
+                        ),
+                        modifier = Modifier
+                            .width(38.dp)
+                            .testTag("${testTagPrefix}_delay_input")
+                            .onFocusChanged { focusState ->
+                                isFocused = focusState.isFocused
+                                if (!focusState.isFocused) {
+                                    val parsed = textValue.toFloatOrNull()
+                                    if (parsed != null) {
+                                        onValueCommit(parsed)
+                                    }
+                                    textValue = formatMinutes(delayMinutes)
+                                }
+                            }
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = stringResource(R.string.unit_min),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GuardMuted
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable {
+                            focusManager.clearFocus()
+                            onStep(1)
+                        }
+                        .testTag("${testTagPrefix}_increase_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.cd_increase_delay),
+                        tint = GuardTextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }

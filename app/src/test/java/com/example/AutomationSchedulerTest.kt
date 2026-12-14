@@ -2,10 +2,13 @@ package com.example
 
 import android.app.AlarmManager
 import android.content.Context
+import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.PrefsManager
+import com.example.data.TileTarget
 import com.example.receiver.AutomationActions
 import com.example.receiver.AutomationScheduler
+import com.example.receiver.StateMonitorReceiver
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +31,7 @@ class AutomationSchedulerTest {
     private var hotspotRestores = 0
     private var mobileDataRestores = 0
     private var airplaneAutoOffs = 0
+    private var unlockCallbacks = 0
 
     private var fakeAirplaneOn = false
     private var fakeHotspotOn = true
@@ -40,6 +44,9 @@ class AutomationSchedulerTest {
         alarmManager = context.getSystemService(AlarmManager::class.java)
 
         prefs.setMasterEnabled(true)
+        prefs.setHotspotGuardEnabled(true)
+        prefs.setMobileDataGuardEnabled(true)
+        prefs.setAirplaneGuardEnabled(true)
         prefs.setHotspotDelayMinutes(0.5f)
         prefs.setMobileDataDelayMinutes(1.0f)
         prefs.setAirplaneDelayMinutes(3.0f)
@@ -48,6 +55,7 @@ class AutomationSchedulerTest {
         hotspotRestores = 0
         mobileDataRestores = 0
         airplaneAutoOffs = 0
+        unlockCallbacks = 0
         fakeAirplaneOn = false
         fakeHotspotOn = true
         fakeMobileDataOn = true
@@ -68,6 +76,10 @@ class AutomationSchedulerTest {
 
             override fun turnOffAirplaneMode() {
                 airplaneAutoOffs++
+            }
+
+            override fun onUserUnlocked() {
+                unlockCallbacks++
             }
         }
     }
@@ -153,5 +165,43 @@ class AutomationSchedulerTest {
         AutomationScheduler.onAirplaneAlarmFired(context)
         assertEquals(1, airplaneAutoOffs)
         assertFalse(AutomationScheduler.hasPendingAirplaneTimer(context))
+    }
+
+    @Test
+    fun `disabling per-feature guard skips scheduling and cancels pending alarm while keeping other guards active`() {
+        // Turn off Hotspot guard, keep Mobile Data guard ON
+        prefs.setHotspotGuardEnabled(false)
+        AutomationScheduler.onFeatureGuardToggled(context, TileTarget.HOTSPOT, false)
+
+        fakeHotspotOn = false
+        fakeMobileDataOn = false
+        AutomationScheduler.onHotspotStateChanged(context, isEnabled = false)
+        AutomationScheduler.onMobileDataStateChanged(context, isEnabled = false)
+
+        assertFalse(AutomationScheduler.hasPendingHotspotTimer(context))
+        assertTrue(AutomationScheduler.hasPendingMobileDataTimer(context))
+
+        AutomationScheduler.onHotspotAlarmFired(context)
+        AutomationScheduler.onMobileDataAlarmFired(context)
+        assertEquals(0, hotspotRestores)
+        assertEquals(1, mobileDataRestores)
+
+        // Turning off Airplane guard cancels any pending Airplane timer and ignores OFF->ON
+        fakeAirplaneOn = true
+        AutomationScheduler.onAirplaneModeChanged(context, isNowOn = true)
+        assertTrue(AutomationScheduler.hasPendingAirplaneTimer(context))
+
+        prefs.setAirplaneGuardEnabled(false)
+        AutomationScheduler.onFeatureGuardToggled(context, TileTarget.AIRPLANE_MODE, false)
+        assertFalse(AutomationScheduler.hasPendingAirplaneTimer(context))
+
+        AutomationScheduler.onAirplaneAlarmFired(context)
+        assertEquals(0, airplaneAutoOffs)
+    }
+
+    @Test
+    fun `user present broadcast notifies active service unlock handler`() {
+        StateMonitorReceiver().onReceive(context, Intent(Intent.ACTION_USER_PRESENT))
+        assertEquals(1, unlockCallbacks)
     }
 }

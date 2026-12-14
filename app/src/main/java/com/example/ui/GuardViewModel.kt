@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.PrefsManager
+import com.example.data.TileTarget
 import com.example.receiver.AutomationScheduler
 import com.example.service.ConnectivityGuardService
 import com.example.util.PermissionStatus
@@ -21,6 +22,9 @@ import kotlin.math.roundToInt
 data class GuardUiState(
     val permissions: PermissionStatus = PermissionStatus(),
     val isMasterEnabled: Boolean = false,
+    val hotspotGuardEnabled: Boolean = true,
+    val mobileDataGuardEnabled: Boolean = true,
+    val airplaneGuardEnabled: Boolean = true,
     val hotspotDelayMinutes: Float = PrefsManager.DEFAULT_HOTSPOT_DELAY_MIN,
     val mobileDataDelayMinutes: Float = PrefsManager.DEFAULT_MOBILE_DATA_DELAY_MIN,
     val airplaneDelayMinutes: Float = PrefsManager.DEFAULT_AIRPLANE_DELAY_MIN,
@@ -67,6 +71,9 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
         return GuardUiState(
             permissions = perms,
             isMasterEnabled = master,
+            hotspotGuardEnabled = prefs.isHotspotGuardEnabled(),
+            mobileDataGuardEnabled = prefs.isMobileDataGuardEnabled(),
+            airplaneGuardEnabled = prefs.isAirplaneGuardEnabled(),
             hotspotDelayMinutes = prefs.getHotspotDelayMinutes(),
             mobileDataDelayMinutes = prefs.getMobileDataDelayMinutes(),
             airplaneDelayMinutes = prefs.getAirplaneDelayMinutes(),
@@ -87,6 +94,9 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 permissions = perms,
                 isMasterEnabled = effectiveMaster,
+                hotspotGuardEnabled = prefs.isHotspotGuardEnabled(),
+                mobileDataGuardEnabled = prefs.isMobileDataGuardEnabled(),
+                airplaneGuardEnabled = prefs.isAirplaneGuardEnabled(),
                 isCalibrated = prefs.isCalibrated(),
                 highlightMissingPermissions = if (perms.allGranted) false else state.highlightMissingPermissions
             )
@@ -118,6 +128,27 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
                 highlightMissingPermissions = false
             )
         }
+    }
+
+    fun onHotspotGuardToggleChanged(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        prefs.setHotspotGuardEnabled(enabled)
+        AutomationScheduler.onFeatureGuardToggled(ctx, TileTarget.HOTSPOT, enabled)
+        _uiState.update { it.copy(hotspotGuardEnabled = enabled) }
+    }
+
+    fun onMobileDataGuardToggleChanged(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        prefs.setMobileDataGuardEnabled(enabled)
+        AutomationScheduler.onFeatureGuardToggled(ctx, TileTarget.MOBILE_DATA, enabled)
+        _uiState.update { it.copy(mobileDataGuardEnabled = enabled) }
+    }
+
+    fun onAirplaneGuardToggleChanged(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        prefs.setAirplaneGuardEnabled(enabled)
+        AutomationScheduler.onFeatureGuardToggled(ctx, TileTarget.AIRPLANE_MODE, enabled)
+        _uiState.update { it.copy(airplaneGuardEnabled = enabled) }
     }
 
     fun onCalibrateTilesClicked() {
