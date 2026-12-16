@@ -53,42 +53,59 @@ data class AgentAction(
 
 object GeminiVisionClient {
 
+    @Volatile
+    var lastStatusMessage: String = "Ready (${Constants.GEMINI_MODEL})"
+        private set
+
     fun mapQuickSettingsTiles(
         screenshot: Bitmap,
         screenWidth: Int,
         screenHeight: Int,
         pageIndex: Int = 0
     ): TileMappingResult? {
-        if (Constants.GEMINI_API_KEY.isBlank()) return null
+        if (Constants.GEMINI_API_KEY.isBlank()) {
+            lastStatusMessage = "Missing API Key"
+            return null
+        }
 
-        val prepared = prepareScaledImage(screenshot, screenWidth, screenHeight)
+        val prepared = prepareScaledImage(screenshot)
         val prompt = """
-            Analyze this Android Quick Settings screenshot (${prepared.imageWidth}x${prepared.imageHeight} pixels, origin (0,0) at top-left).
+            Analyze this Android Quick Settings screenshot on a normalized 0..1000 coordinate grid where (0,0) is top-left and (1000,1000) is bottom-right.
             Device: ${Build.MANUFACTURER}. Goal: SYNC_ALL_COORDINATES.
-            Locate the exact center (x, y) pixel coordinates for these three Quick Settings tiles:
+            Locate the exact center (x, y) normalized coordinates [0..1000] for these three Quick Settings tiles:
             1. Hotspot (Personal Hotspot, Mobile Hotspot, Wi-Fi hotspot, Portable hotspot, or Tethering)
             2. Mobile Data (Mobile data, Cellular data, or Internet)
             3. Airplane Mode (Airplane mode or Flight mode)
 
             Return ONLY valid JSON matching this schema:
             {
-              "hotspot": {"x": <int>, "y": <int>, "page": $pageIndex} or null,
-              "mobile_data": {"x": <int>, "y": <int>, "page": $pageIndex} or null,
-              "airplane_mode": {"x": <int>, "y": <int>, "page": $pageIndex} or null
+              "hotspot": {"x": <int 0..1000>, "y": <int 0..1000>, "page": $pageIndex} or null,
+              "mobile_data": {"x": <int 0..1000>, "y": <int 0..1000>, "page": $pageIndex} or null,
+              "airplane_mode": {"x": <int 0..1000>, "y": <int 0..1000>, "page": $pageIndex} or null
             }
             If a tile is not visible on this screenshot, set its value to null.
-            Coordinates must be integers within x=[0,${prepared.imageWidth}] and y=[0,${prepared.imageHeight}].
         """.trimIndent()
 
         val text = executeVisionRequest(prompt, prepared.base64Image) ?: return null
-        return parseMappingJson(
+        val parsed = parseMappingJson(
             jsonText = text,
-            scaleX = prepared.scaleX,
-            scaleY = prepared.scaleY,
+            scaleX = screenWidth.toFloat() / 1000f,
+            scaleY = screenHeight.toFloat() / 1000f,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             defaultPage = pageIndex
         )
+        lastStatusMessage = if (parsed != null && parsed.hasAny) {
+            val found = listOfNotNull(
+                parsed.hotspot?.let { "Hotspot" },
+                parsed.mobileData?.let { "Data" },
+                parsed.airplaneMode?.let { "Airplane" }
+            ).joinToString(", ")
+            "AI OK ✓ ($found)"
+        } else {
+            "AI Parse Empty"
+        }
+        return parsed
     }
 
     fun nextAgentAction(
@@ -98,57 +115,54 @@ object GeminiVisionClient {
         goal: AgentGoal,
         manufacturer: String = Build.MANUFACTURER
     ): AgentAction? {
-        if (Constants.GEMINI_API_KEY.isBlank()) return null
+        if (Constants.GEMINI_API_KEY.isBlank()) {
+            lastStatusMessage = "Missing API Key"
+            return null
+        }
 
-        val prepared = prepareScaledImage(screenshot, screenWidth, screenHeight)
+        val prepared = prepareScaledImage(screenshot)
         val prompt = buildAgentPrompt(
-            width = prepared.imageWidth,
-            height = prepared.imageHeight,
             manufacturer = manufacturer,
             goal = goal
         )
 
         val text = executeVisionRequest(prompt, prepared.base64Image) ?: return null
-        return parseAgentActionJson(
+        val parsed = parseAgentActionJson(
             jsonText = text,
-            scaleX = prepared.scaleX,
-            scaleY = prepared.scaleY,
+            scaleX = screenWidth.toFloat() / 1000f,
+            scaleY = screenHeight.toFloat() / 1000f,
             screenWidth = screenWidth,
             screenHeight = screenHeight
         )
+        lastStatusMessage = if (parsed != null) {
+            "AI Agent: ${parsed.action.name}"
+        } else {
+            "AI Agent Parse Error"
+        }
+        return parsed
     }
 
     private fun buildAgentPrompt(
-        width: Int,
-        height: Int,
         manufacturer: String,
         goal: AgentGoal
     ): String = """
-        You are an Android UI Vision Navigation Agent. Screen size: ${width}x${height}. Device: $manufacturer. Current Goal: ${goal.name}.
+        You are an Android UI Vision Navigation Agent. Use normalized 0..1000 coordinates (0=left/top, 1000=right/bottom). Device: $manufacturer. Current Goal: ${goal.name}.
         Analyze the screenshot carefully and return ONLY a JSON object:
         {"action": "TAP" | "SWIPE" | "DRAG" | "WAIT_FOR_UNLOCK" | "DONE", "x1": int, "y1": int, "x2": int, "y2": int, "reason": "short_code"}
         Rules:
-        1. If a PIN, Pattern, Password, or Biometric lock screen is blocking access, return WAIT_FOR_UNLOCK.
-        2. If a confirmation popup asks to turn off Wi-Fi or confirm Hotspot/Data, return TAP on the positive/OK button.
+        1. If a PIN, Pattern, Password, or Biometric prompt is blocking access (keypad/pattern dots visible), return WAIT_FOR_UNLOCK.
+        2. If a confirmation popup asks to turn off Wi-Fi or confirm Hotspot/Data, return TAP on the positive/OK button center (x1, y1).
         3. If the target tile is visible and needs toggling, return TAP on its center (x1, y1).
         4. If the target tile is already in the desired state, return DONE.
-        5. If Quick Settings is collapsed or tile is on another page, return SWIPE downward or right-to-left across the tile grid.
-        6. If the tile is hidden, TAP the Edit/Pencil (✎) button, find the hidden tile, and return DRAG from hidden tile (x1, y1) into active top grid (x2, y2).
+        5. If Quick Settings is collapsed or tile is on another page, return SWIPE downward (500,30 -> 500,480) or right-to-left (850,300 -> 150,300).
+        6. If the tile is hidden, TAP the Edit/Pencil button, find the hidden tile, and return DRAG from hidden tile (x1, y1) into active top grid (x2, y2).
     """.trimIndent()
 
     private data class PreparedImage(
-        val base64Image: String,
-        val imageWidth: Int,
-        val imageHeight: Int,
-        val scaleX: Float,
-        val scaleY: Float
+        val base64Image: String
     )
 
-    private fun prepareScaledImage(
-        screenshot: Bitmap,
-        screenWidth: Int,
-        screenHeight: Int
-    ): PreparedImage {
+    private fun prepareScaledImage(screenshot: Bitmap): PreparedImage {
         val targetBitmap = if (screenshot.width > 1280) {
             val ratio = 1080f / screenshot.width.toFloat()
             val scaledHeight = (screenshot.height * ratio).roundToInt().coerceAtLeast(1)
@@ -157,30 +171,38 @@ object GeminiVisionClient {
             screenshot
         }
 
-        val sendWidth = targetBitmap.width.coerceAtLeast(1)
-        val sendHeight = targetBitmap.height.coerceAtLeast(1)
-        val scaleX = screenWidth.toFloat() / sendWidth.toFloat()
-        val scaleY = screenHeight.toFloat() / sendHeight.toFloat()
-
         val jpegBytes = ByteArrayOutputStream().use { baos ->
-            targetBitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos)
+            targetBitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
             baos.toByteArray()
         }
         if (targetBitmap !== screenshot) {
             targetBitmap.recycle()
         }
 
-        val base64Image = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-        return PreparedImage(
-            base64Image = base64Image,
-            imageWidth = sendWidth,
-            imageHeight = sendHeight,
-            scaleX = scaleX,
-            scaleY = scaleY
-        )
+        return PreparedImage(base64Image = Base64.encodeToString(jpegBytes, Base64.NO_WRAP))
     }
 
     private fun executeVisionRequest(prompt: String, base64Image: String): String? {
+        val firstAttempt = sendVisionHttp(prompt, base64Image, includeThinkingZero = true)
+        if (firstAttempt.text != null) return firstAttempt.text
+        if (firstAttempt.httpCode == 400) {
+            // Retry without thinkingConfig in case endpoint rejects the optional field
+            val retry = sendVisionHttp(prompt, base64Image, includeThinkingZero = false)
+            return retry.text
+        }
+        return null
+    }
+
+    private data class VisionHttpResult(
+        val httpCode: Int,
+        val text: String?
+    )
+
+    private fun sendVisionHttp(
+        prompt: String,
+        base64Image: String,
+        includeThinkingZero: Boolean
+    ): VisionHttpResult {
         val textPart = JSONObject().put("text", prompt)
         val imagePart = JSONObject().put(
             "inlineData",
@@ -194,6 +216,9 @@ object GeminiVisionClient {
         val generationConfig = JSONObject()
             .put("temperature", 0.0)
             .put("responseMimeType", "application/json")
+        if (includeThinkingZero) {
+            generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
 
         val payload = JSONObject()
             .put("contents", JSONArray().put(content))
@@ -215,20 +240,34 @@ object GeminiVisionClient {
                 os.flush()
             }
 
-            if (conn.responseCode !in 200..299) {
-                return null
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = try {
+                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                val shortErr = errBody.take(90).replace("\n", " ").trim()
+                lastStatusMessage = "AI HTTP $code${if (shortErr.isNotEmpty()) ": $shortErr" else ""}"
+                return VisionHttpResult(code, null)
             }
 
             val responseBody = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            extractCandidateText(responseBody)
-        } catch (_: Exception) {
-            null
+            val text = extractCandidateText(responseBody)
+            if (text == null) {
+                lastStatusMessage = "AI Empty Candidate"
+            }
+            VisionHttpResult(code, text)
+        } catch (e: Exception) {
+            lastStatusMessage = "AI Error: ${e.javaClass.simpleName}"
+            VisionHttpResult(-1, null)
         } finally {
             conn?.disconnect()
         }
     }
 
-    private fun extractCandidateText(responseBody: String): String? {
+    @VisibleForTesting
+    internal fun extractCandidateText(responseBody: String): String? {
         return try {
             val root = JSONObject(responseBody)
             val candidates = root.optJSONArray("candidates") ?: return null
@@ -236,6 +275,14 @@ object GeminiVisionClient {
             val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null
             val parts = content.optJSONArray("parts") ?: return null
             if (parts.length() == 0) return null
+
+            // Prefer non-thought text parts (Gemini 2.5 Flash thinking compatibility)
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (part.optBoolean("thought", false)) continue
+                val txt = part.optString("text", "")
+                if (txt.isNotBlank()) return txt
+            }
             parts.getJSONObject(0).optString("text", null)
         } catch (_: Exception) {
             null

@@ -18,16 +18,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -136,8 +133,7 @@ fun GuardDashboardScreen(
                 indication = null
             ) {
                 focusManager.clearFocus()
-            }
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            },
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -207,6 +203,8 @@ fun GuardDashboardScreen(
             MasterActivationBar(
                 isActive = uiState.isMasterEnabled,
                 isConnected = uiState.isConnected,
+                scheduleEnabled = uiState.scheduleConfig.enabled,
+                scheduleOnMinutes = uiState.scheduleConfig.onMinutesOfDay,
                 onToggle = {
                     focusManager.clearFocus()
                     onMasterToggleChanged(it)
@@ -821,6 +819,8 @@ private fun CalibrateTilesButton(
 private fun MasterActivationBar(
     isActive: Boolean,
     isConnected: Boolean,
+    scheduleEnabled: Boolean,
+    scheduleOnMinutes: Int,
     onToggle: (Boolean) -> Unit
 ) {
     val borderColor by animateColorAsState(
@@ -881,12 +881,14 @@ private fun MasterActivationBar(
                         style = MaterialTheme.typography.titleMedium,
                         color = GuardTextPrimary
                     )
+                    val subtitle = when {
+                        isConnected -> stringResource(R.string.master_active)
+                        scheduleEnabled && !isActive ->
+                            "Off until ${com.example.receiver.ScheduleManager.formatTimeOfDay(scheduleOnMinutes)}"
+                        else -> stringResource(R.string.master_inactive)
+                    }
                     Text(
-                        text = if (isConnected) {
-                            stringResource(R.string.master_active)
-                        } else {
-                            stringResource(R.string.master_inactive)
-                        },
+                        text = subtitle,
                         style = MaterialTheme.typography.labelMedium,
                         color = if (isConnected) GuardEmerald else GuardMuted
                     )

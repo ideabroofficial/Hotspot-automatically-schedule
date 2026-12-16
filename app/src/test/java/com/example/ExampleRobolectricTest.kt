@@ -16,10 +16,26 @@ import com.example.ai.TileCoordinate
 import com.example.ai.TileMappingResult
 import com.example.data.PrefsManager
 import com.example.data.TileTarget
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import com.example.data.ScheduleOverrideMode
+import com.example.p2p.P2PBridgeManager
+import com.example.p2p.PeerDeviceState
+import com.example.p2p.PeerTransport
+import com.example.receiver.AutomationScheduler
+import com.example.ui.AdminPanelScreen
+import com.example.ui.AdminUiState
 import com.example.ui.GuardDashboardScreen
 import com.example.ui.GuardUiState
 import com.example.ui.theme.LinkGuardTheme
 import com.example.util.PermissionStatus
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -239,4 +255,183 @@ class ExampleRobolectricTest {
         assertTrue(calibrateClicked)
         assertTrue(toggled)
     }
+
+    @Test
+    fun `gemini extractCandidateText skips thinking parts and returns json output`() {
+        val response = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {"thought": true, "text": "Let me analyze the screenshot..."},
+                      {"text": "{\"hotspot\":{\"x\":250,\"y\":310,\"page\":0},\"mobile_data\":null,\"airplane_mode\":null}"}
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val extracted = GeminiVisionClient.extractCandidateText(response)
+        assertNotNull(extracted)
+        val parsed = GeminiVisionClient.parseMappingJson(
+            jsonText = extracted!!,
+            scaleX = 1.08f,
+            scaleY = 2.4f,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertNotNull(parsed?.hotspot)
+        assertEquals(270, parsed?.hotspot?.x)
+        assertEquals(744, parsed?.hotspot?.y)
+    }
+
+    @Test
+    fun `prefs manager verifies default admin pin 1234 and updates pin`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = PrefsManager(context)
+        assertTrue(prefs.verifyAdminPin("1234"))
+        assertFalse(prefs.verifyAdminPin("9999"))
+
+        prefs.setAdminPin("5678")
+        assertFalse(prefs.verifyAdminPin("1234"))
+        assertTrue(prefs.verifyAdminPin("5678"))
+    }
+
+    @Test
+    fun `p2p bridge applies remote json commands locally and exports state`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AutomationScheduler.permissionCheckOverride = { true }
+        try {
+            val timerUpdated = P2PBridgeManager.applyCommandLocally(
+                context = context,
+                command = "SET_TIMERS",
+                payload = JSONObject().put("hotspotMin", 2.5).put("mobileDataMin", 1.5)
+            )
+            assertEquals(2.5f, timerUpdated.hotspotDelayMinutes, 0.001f)
+            assertEquals(1.5f, timerUpdated.mobileDataDelayMinutes, 0.001f)
+
+            val guardUpdated = P2PBridgeManager.applyCommandLocally(
+                context = context,
+                command = "SET_FEATURE_GUARDS",
+                payload = JSONObject().put("hotspot", false)
+            )
+            assertFalse(guardUpdated.hotspotGuardEnabled)
+
+            val scheduleUpdated = P2PBridgeManager.applyCommandLocally(
+                context = context,
+                command = "SET_SCHEDULE",
+                payload = JSONObject().put("enabled", true).put("offMinutes", 60).put("onMinutes", 360)
+            )
+            assertTrue(scheduleUpdated.scheduleEnabled)
+            assertEquals(60, scheduleUpdated.scheduleOffMinutes)
+            assertEquals(360, scheduleUpdated.scheduleOnMinutes)
+
+            val forcedOff = P2PBridgeManager.applyCommandLocally(context, "FORCE_OFF", JSONObject())
+            assertFalse(forcedOff.masterEnabled)
+            assertEquals(ScheduleOverrideMode.FORCE_OFF, forcedOff.scheduleOverride)
+
+            val forcedOn = P2PBridgeManager.applyCommandLocally(context, "FORCE_ON", JSONObject())
+            assertTrue(forcedOn.masterEnabled)
+            assertEquals(ScheduleOverrideMode.FORCE_ON, forcedOn.scheduleOverride)
+        } finally {
+            AutomationScheduler.resetForTest(context)
+        }
+    }
+
+    @Test
+    fun `admin panel pin gate unlocks with 1234 and allows device selection and actions`() {
+        val local = PeerDeviceState(
+            deviceId = "local-1",
+            deviceName = "Pixel 9",
+            transport = PeerTransport.LOCAL,
+            lastAiStatus = "AI OK ✓ (Hotspot, Data)"
+        )
+        val remote = PeerDeviceState(
+            deviceId = "peer-2",
+            deviceName = "Galaxy S24",
+            transport = PeerTransport.LAN,
+            ipAddress = "192.168.43.1",
+            port = 47832,
+            hotspotDelayMinutes = 2.0f
+        )
+
+        var selectedId = local.deviceId
+        var forceOnCalled = false
+        var forceOffCalled = false
+        var scheduleToggledTo: Boolean? = null
+
+        composeRule.setContent {
+            LinkGuardTheme {
+                var state by remember {
+                    mutableStateOf(
+                        AdminUiState(
+                            isUnlocked = false,
+                            selectedDeviceId = local.deviceId,
+                            devices = listOf(local, remote),
+                            selectedDevice = local
+                        )
+                    )
+                }
+
+                AdminPanelScreen(
+                    adminState = state,
+                    isCalibrating = false,
+                    onUnlock = { pin ->
+                        if (pin == "1234") {
+                            state = state.copy(isUnlocked = true, pinError = false)
+                        } else {
+                            state = state.copy(isUnlocked = false, pinError = true)
+                        }
+                    },
+                    onLock = { state = state.copy(isUnlocked = false) },
+                    onSelectDevice = { id ->
+                        selectedId = id
+                        state = state.copy(
+                            selectedDeviceId = id,
+                            selectedDevice = state.devices.find { it.deviceId == id }
+                        )
+                    },
+                    onRefreshPeers = {},
+                    onUpdateBridgeSettings = { _, _ -> },
+                    onAddManualPeer = {},
+                    onForceOnNow = { forceOnCalled = true },
+                    onForceOffNow = { forceOffCalled = true },
+                    onSetFeatureGuard = { _, _ -> },
+                    onStepDelay = { _, _ -> },
+                    onUpdateSchedule = { enabled, _, _ -> scheduleToggledTo = enabled },
+                    onCalibrateSelected = {},
+                    onUpdatePin = {}
+                )
+            }
+        }
+
+        // Wrong PIN rejected
+        composeRule.onNodeWithTag("admin_pin_input").performTextInput("9999")
+        composeRule.onNodeWithTag("admin_unlock_button").performClick()
+        composeRule.onNodeWithText("Incorrect PIN").assertIsDisplayed()
+
+        // Unlock with 1234
+        composeRule.onNodeWithTag("admin_pin_input").performTextReplacement("1234")
+        composeRule.onNodeWithTag("admin_unlock_button").performClick()
+        composeRule.waitForIdle()
+
+        // Device dropdown lists local & remote peer and switches selection
+        composeRule.onNodeWithTag("device_dropdown").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("device_option_peer-2").performClick()
+        assertEquals("peer-2", selectedId)
+
+        // Force On / Force Off + AI status + Schedule switch work
+        composeRule.onNodeWithTag("admin_force_on_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("admin_force_off_button").performScrollTo().performClick()
+        assertTrue(forceOnCalled)
+        assertTrue(forceOffCalled)
+
+        composeRule.onNodeWithTag("admin_ai_status_text").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_lazy_column").performScrollToNode(hasTestTag("schedule_enabled_switch"))
+        composeRule.onNodeWithTag("schedule_enabled_switch").performScrollTo().performClick()
+        assertEquals(true, scheduleToggledTo)
+    }
 }
+

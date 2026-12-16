@@ -73,6 +73,21 @@ class StateMonitorReceiver : BroadcastReceiver() {
             Intent.ACTION_USER_PRESENT -> {
                 AutomationScheduler.onUserPresent(appContext)
             }
+
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED -> {
+                ScheduleManager.rescheduleAlarms(appContext)
+            }
+
+            ScheduleManager.ACTION_SCHEDULE_OFF -> {
+                acquireBriefWakeLock(appContext)
+                ScheduleManager.onScheduleOffFired(appContext)
+            }
+
+            ScheduleManager.ACTION_SCHEDULE_ON -> {
+                acquireBriefWakeLock(appContext)
+                ScheduleManager.onScheduleOnFired(appContext)
+            }
         }
     }
 
@@ -146,6 +161,7 @@ object AutomationScheduler {
         val prefs = PrefsManager(appContext)
         prefs.clearAllPendingAlarms()
         prefs.setWasAirplaneModeOn(isAirplaneOn(appContext))
+        ScheduleManager.rescheduleAlarms(appContext)
         evaluateAllStates(appContext)
     }
 
@@ -153,6 +169,7 @@ object AutomationScheduler {
         val appContext = context.applicationContext
         val prefs = PrefsManager(appContext)
         prefs.setWasAirplaneModeOn(isAirplaneOn(appContext))
+        ScheduleManager.rescheduleAlarms(appContext)
         evaluateAllStates(appContext)
     }
 

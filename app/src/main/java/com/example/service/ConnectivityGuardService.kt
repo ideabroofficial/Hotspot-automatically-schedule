@@ -33,6 +33,7 @@ import com.example.ai.TileCoordinate
 import com.example.ai.TileMappingResult
 import com.example.data.PrefsManager
 import com.example.data.TileTarget
+import com.example.p2p.P2PBridgeManager
 import com.example.receiver.AutomationActions
 import com.example.receiver.AutomationScheduler
 import com.example.receiver.StateMonitorReceiver
@@ -70,6 +71,9 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     private var isCalibrating = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var shouldRelockAfterBatch = false
+    private var currentTaskLockAttempts = 0
+    private var currentTaskPinBlocks = 0
+    private var lastScreenshotAtMs = 0L
 
     // Proactive QS Layout Watcher state
     private var wasInQuickSettings = false
@@ -85,6 +89,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         super.onServiceConnected()
         instance = this
         registerMonitors()
+        P2PBridgeManager.start(this)
         AutomationScheduler.onServiceReady(this)
     }
 
@@ -326,18 +331,18 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         if (!isScreenInteractiveAndUnlocked()) return
         if (isCalibrating || taskQueue.isNotEmpty() || !isAgentRunning.compareAndSet(false, true)) return
 
-        performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-        handler.postDelayed({
+        openQuickSettingsForExecution {
             if (!isScreenInteractiveAndUnlocked()) {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 isAgentRunning.set(false)
-                return@postDelayed
+                return@openQuickSettingsForExecution
             }
             val nodeFallback = scanAllTileBounds(page = 0)
             captureQuickSettingsBitmap { bitmap ->
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 if (bitmap == null) {
                     saveMappingWithFallback(null, nodeFallback)
+                    PrefsManager(this).setLastAiStatus("Screenshot unavailable (Node fallback)")
                     isAgentRunning.set(false)
                     return@captureQuickSettingsBitmap
                 }
@@ -355,9 +360,11 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                         bitmap.recycle()
                     }
 
+                    val prefs = PrefsManager(this)
+                    prefs.setLastAiStatus(GeminiVisionClient.lastStatusMessage)
                     val saved = saveMappingWithFallback(aiResult, nodeFallback)
-                    if (saved && aiResult != null) {
-                        PrefsManager(this).setNeedsAiRecalibration(false)
+                    if (saved && aiResult != null && aiResult.hasAny) {
+                        prefs.setNeedsAiRecalibration(false)
                     }
 
                     handler.post {
@@ -368,7 +375,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                     }
                 }
             }
-        }, CALIBRATE_OPEN_DELAY_MS)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -382,14 +389,13 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                 return@post
             }
             isCalibrating = true
-            performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-
-            handler.postDelayed({
+            openQuickSettingsForExecution {
                 val nodeFallback = scanAllTileBounds(page = 0)
                 captureQuickSettingsBitmap { bitmap ->
                     performGlobalAction(GLOBAL_ACTION_BACK)
                     if (bitmap == null) {
                         val saved = saveMappingWithFallback(null, nodeFallback)
+                        PrefsManager(this).setLastAiStatus("Screenshot failed (Node fallback)")
                         isCalibrating = false
                         isAgentRunning.set(false)
                         onComplete(saved)
@@ -409,9 +415,16 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                             bitmap.recycle()
                         }
 
+                        val prefs = PrefsManager(this)
+                        val aiMsg = GeminiVisionClient.lastStatusMessage
                         val saved = saveMappingWithFallback(aiResult, nodeFallback)
-                        if (saved && aiResult != null) {
-                            PrefsManager(this).setNeedsAiRecalibration(false)
+                        if (aiResult != null && aiResult.hasAny) {
+                            prefs.setLastAiStatus(aiMsg)
+                            prefs.setNeedsAiRecalibration(false)
+                        } else if (saved) {
+                            prefs.setLastAiStatus("Node Fallback ($aiMsg)")
+                        } else {
+                            prefs.setLastAiStatus(aiMsg)
                         }
                         handler.post {
                             isCalibrating = false
@@ -423,7 +436,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                         }
                     }
                 }
-            }, CALIBRATE_OPEN_DELAY_MS)
+            }
         }
     }
 
@@ -441,11 +454,21 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         return true
     }
 
-    private fun captureQuickSettingsBitmap(onBitmap: (Bitmap?) -> Unit) {
+    private fun captureQuickSettingsBitmap(retried: Boolean = false, onBitmap: (Bitmap?) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             onBitmap(null)
             return
         }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val elapsed = now - lastScreenshotAtMs
+        if (elapsed in 0 until MIN_SCREENSHOT_INTERVAL_MS) {
+            handler.postDelayed({
+                captureQuickSettingsBitmap(retried, onBitmap)
+            }, MIN_SCREENSHOT_INTERVAL_MS - elapsed)
+            return
+        }
+
+        lastScreenshotAtMs = now
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -471,7 +494,13 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        onBitmap(null)
+                        if (!retried && errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                            handler.postDelayed({
+                                captureQuickSettingsBitmap(retried = true, onBitmap = onBitmap)
+                            }, MIN_SCREENSHOT_INTERVAL_MS)
+                        } else {
+                            onBitmap(null)
+                        }
                     }
                 }
             )
@@ -498,17 +527,21 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
 
     override fun onUserUnlocked() {
         handler.post {
-            if (pendingTasksAwaitingUnlock.isEmpty()) return@post
-            val toResume = pendingTasksAwaitingUnlock.toList()
-            pendingTasksAwaitingUnlock.clear()
-            for (task in toResume) {
-                if (isTaskGuardEnabled(task) && !isTargetAchieved(task) && !taskQueue.contains(task)) {
-                    taskQueue.addLast(task)
+            currentTaskLockAttempts = 0
+            currentTaskPinBlocks = 0
+            if (pendingTasksAwaitingUnlock.isNotEmpty()) {
+                val toResume = pendingTasksAwaitingUnlock.toList()
+                pendingTasksAwaitingUnlock.clear()
+                for (task in toResume) {
+                    if (isTaskGuardEnabled(task) && !isTargetAchieved(task) && !taskQueue.contains(task)) {
+                        taskQueue.addLast(task)
+                    }
+                }
+                if (taskQueue.isNotEmpty() && isAgentRunning.compareAndSet(false, true)) {
+                    prepareWakeAndStartNext()
                 }
             }
-            if (taskQueue.isNotEmpty() && isAgentRunning.compareAndSet(false, true)) {
-                prepareWakeAndStartNext()
-            }
+            AutomationScheduler.evaluateAllStates(this)
         }
     }
 
@@ -553,6 +586,11 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         return pm?.isInteractive != false && km?.isDeviceLocked != true
     }
 
+    private fun isLockScreenActive(): Boolean {
+        val km = getSystemService(KeyguardManager::class.java)
+        return km?.isKeyguardLocked == true || km?.isDeviceLocked == true
+    }
+
     private fun prepareWakeAndStartNext() {
         if (taskQueue.isEmpty()) {
             finishBatchAndRelockIfNeeded()
@@ -566,24 +604,13 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         }
 
         val pm = getSystemService(PowerManager::class.java)
-        val km = getSystemService(KeyguardManager::class.java)
-
-        // Edge Case 1: Secure Lock Screen (PIN / Pattern / Password / Biometric)
-        if (km?.isDeviceLocked == true) {
-            val next = taskQueue.removeFirstOrNull()
-            if (next != null) {
-                pauseForUnlock(next)
-            } else {
-                isAgentRunning.set(false)
-            }
-            return
-        }
-
         val isScreenOff = pm?.isInteractive == false
-        val isSwipeLocked = km?.isKeyguardLocked == true
+        val isLocked = isLockScreenActive()
 
-        if ((isScreenOff || isSwipeLocked) && !shouldRelockAfterBatch) {
+        if ((isScreenOff || isLocked) && !shouldRelockAfterBatch) {
             shouldRelockAfterBatch = true
+        }
+        if (isScreenOff || isLocked) {
             acquireScreenWakeLock()
         }
 
@@ -597,6 +624,9 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     }
 
     private fun processNextTask() {
+        currentTaskLockAttempts = 0
+        currentTaskPinBlocks = 0
+
         val next = taskQueue.removeFirstOrNull()
         if (next == null) {
             finishBatchAndRelockIfNeeded()
@@ -618,12 +648,6 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             return
         }
 
-        val km = getSystemService(KeyguardManager::class.java)
-        if (km?.isDeviceLocked == true) {
-            pauseForUnlock(next)
-            return
-        }
-
         runThreeLayerAttempt(next)
     }
 
@@ -637,6 +661,8 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                 pendingTasksAwaitingUnlock.add(queued)
             }
         }
+        currentTaskLockAttempts = 0
+        currentTaskPinBlocks = 0
         shouldRelockAfterBatch = false
         releaseWakeLock()
         performGlobalAction(GLOBAL_ACTION_BACK)
@@ -715,9 +741,33 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             onTaskCompleted(task)
             return
         }
-        val km = getSystemService(KeyguardManager::class.java)
-        if (km?.isDeviceLocked == true) {
-            pauseForUnlock(task)
+
+        val pm = getSystemService(PowerManager::class.java)
+        if (isLockScreenActive()) {
+            if (currentTaskLockAttempts >= MAX_LOCKSCREEN_ATTEMPTS) {
+                pauseForUnlock(task)
+                return
+            }
+            currentTaskLockAttempts++
+            if (pm?.isInteractive == false) {
+                acquireScreenWakeLock()
+                handler.postDelayed({
+                    executeThreeLayerOnAwakeScreen(task)
+                }, WAKE_SETTLE_DELAY_MS)
+                return
+            }
+        }
+
+        executeThreeLayerOnAwakeScreen(task)
+    }
+
+    private fun executeThreeLayerOnAwakeScreen(task: TaskType) {
+        if (!isGuardAndTaskAllowed(task)) {
+            processNextTask()
+            return
+        }
+        if (isTargetAchieved(task)) {
+            onTaskCompleted(task)
             return
         }
 
@@ -904,11 +954,6 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             onTaskCompleted(task)
             return
         }
-        val km = getSystemService(KeyguardManager::class.java)
-        if (km?.isDeviceLocked == true) {
-            pauseForUnlock(task)
-            return
-        }
         if (step > MAX_AGENT_STEPS) {
             scheduleRetry(task)
             return
@@ -934,6 +979,7 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                     bitmap.recycle()
                 }
 
+                PrefsManager(this).setLastAiStatus(GeminiVisionClient.lastStatusMessage)
                 handler.post {
                     handleAgentAction(task, action, step, currentPage)
                 }
@@ -962,7 +1008,15 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
 
         when (action.action) {
             AgentActionType.WAIT_FOR_UNLOCK -> {
-                pauseForUnlock(task)
+                currentTaskPinBlocks++
+                if (isLockScreenActive() &&
+                    currentTaskLockAttempts < MAX_LOCKSCREEN_ATTEMPTS &&
+                    currentTaskPinBlocks < MAX_LOCKSCREEN_PIN_BLOCKS
+                ) {
+                    scheduleRetry(task)
+                } else {
+                    pauseForUnlock(task)
+                }
             }
 
             AgentActionType.DONE -> {
@@ -1125,6 +1179,12 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
 
     private fun scheduleRetry(task: TaskType) {
         performGlobalAction(GLOBAL_ACTION_BACK)
+
+        if (isLockScreenActive() && currentTaskLockAttempts >= MAX_LOCKSCREEN_ATTEMPTS) {
+            pauseForUnlock(task)
+            return
+        }
+
         handler.postDelayed({
             if (!isGuardAndTaskAllowed(task)) {
                 processNextTask()
@@ -1134,11 +1194,17 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
                 onTaskCompleted(task)
                 return@postDelayed
             }
+            if (isLockScreenActive() && currentTaskLockAttempts >= MAX_LOCKSCREEN_ATTEMPTS) {
+                pauseForUnlock(task)
+                return@postDelayed
+            }
             runThreeLayerAttempt(task)
         }, RETRY_INTERVAL_MS)
     }
 
     private fun onTaskCompleted(task: TaskType) {
+        currentTaskLockAttempts = 0
+        currentTaskPinBlocks = 0
         if (task == TaskType.TURN_OFF_AIRPLANE_MODE && !SystemStateUtils.isAirplaneModeOn(this)) {
             // Wait ~2.5s for cellular radio init, then restore only enabled guards
             handler.postDelayed({
@@ -1174,13 +1240,15 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
     private fun openQuickSettingsForExecution(onOpened: () -> Unit) {
         performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
         handler.postDelayed({
-            if (hasSystemUiWindow()) {
+            if (hasQuickSettingsTilesVisible()) {
                 onOpened()
             } else {
+                // On lock screens, SystemUI window is already present, so verify QS tiles explicitly
+                // and swipe down from status bar when GLOBAL_ACTION_QUICK_SETTINGS didn't pull down shade.
                 swipeOpenQuickSettings {
                     handler.postDelayed({
                         onOpened()
-                    }, 450L)
+                    }, 550L)
                 }
             }
         }, QS_OPEN_SETTLE_MS)
@@ -1522,11 +1590,14 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
         private const val MAX_PARENT_TRAVERSAL = 6
         private const val MAX_AGENT_STEPS = 8
         private const val MAX_OFFLINE_QS_PAGES = 2
-        private const val CALIBRATE_OPEN_DELAY_MS = 600L
-        private const val QS_OPEN_SETTLE_MS = 600L
-        private const val WAKE_SETTLE_DELAY_MS = 450L
-        private const val VERIFY_AFTER_CLICK_MS = 800L
+        const val MAX_LOCKSCREEN_ATTEMPTS = 3
+        private const val MAX_LOCKSCREEN_PIN_BLOCKS = 2
+        private const val CALIBRATE_OPEN_DELAY_MS = 750L
+        private const val QS_OPEN_SETTLE_MS = 750L
+        private const val WAKE_SETTLE_DELAY_MS = 600L
+        private const val VERIFY_AFTER_CLICK_MS = 850L
         private const val AGENT_STEP_SETTLE_MS = 900L
+        private const val MIN_SCREENSHOT_INTERVAL_MS = 1_150L
         private const val SWIPE_DURATION_MS = 280L
         private const val DRAG_DURATION_MS = 600L
         private const val WIFI_OFF_SETTLE_MS = 600L
@@ -1551,7 +1622,10 @@ class ConnectivityGuardService : AccessibilityService(), AutomationActions {
             "hotspot",
             "mobile data",
             "internet",
-            "airplane"
+            "airplane",
+            "wi-fi",
+            "bluetooth",
+            "flashlight"
         )
 
         private val HOTSPOT_KEYWORDS = listOf(

@@ -27,4 +27,30 @@
     <string name="cd_decrease_delay">Decrease delay</string>
     <string name="cd_increase_delay">Increase delay</string>
     <string name="cd_toggle_guard">Toggle guard</string>
+
+    <string name="nav_guard">Guard</string>
+    <string name="nav_admin">Admin</string>
+    <string name="admin_access_title">Admin Access</string>
+    <string name="admin_pin_label">PIN</string>
+    <string name="admin_unlock">Unlock</string>
+    <string name="admin_wrong_pin">Incorrect PIN</string>
+    <string name="admin_lock">Lock</string>
+    <string name="admin_section_bridge">PEER BRIDGE (NO DB)</string>
+    <string name="admin_target_device">Target Device</string>
+    <string name="admin_this_device">This Device (Local)</string>
+    <string name="admin_room_code">Bridge Code</string>
+    <string name="admin_add_ip">Add IP</string>
+    <string name="admin_refresh_peers">Refresh</string>
+    <string name="admin_section_live">LIVE CONTROL</string>
+    <string name="admin_turn_on_now">Turn On Now</string>
+    <string name="admin_turn_off_now">Turn Off Now</string>
+    <string name="admin_run_ai_calibration">Test &amp; Calibrate AI</string>
+    <string name="admin_section_schedule">AUTO SCHEDULE</string>
+    <string name="admin_daily_schedule">Daily Off Window</string>
+    <string name="admin_off_at">Turn Off At</string>
+    <string name="admin_on_at">Turn On At</string>
+    <string name="admin_section_security">ADMIN SECURITY</string>
+    <string name="admin_change_pin">Update PIN</string>
+    <string name="admin_save">Save</string>
+    <string name="admin_cancel">Cancel</string>
 </resources>
